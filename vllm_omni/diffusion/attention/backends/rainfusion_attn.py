@@ -1063,11 +1063,15 @@ class RainFusionAttentionImpl(AttentionImpl):
                 q_c = q if q.is_contiguous() else q.contiguous()
                 k_c = k if k.is_contiguous() else k.contiguous()
                 v_c = v if v.is_contiguous() else v.contiguous()
+                q_bnsd_est = None
+                k_bnsd_est = None
                 if smask is None or sct is None:
                     # Only transpose Q & K for bug-free BNSD sparse_block_estimate; V & Output stay BSND!
+                    q_bnsd_est = q_c.transpose(1, 2).contiguous()
+                    k_bnsd_est = k_c.transpose(1, 2).contiguous()
                     smask, sct = get_estimate_mask(
-                        q_c.transpose(1, 2).contiguous(),
-                        k_c.transpose(1, 2).contiguous(),
+                        q_bnsd_est,
+                        k_bnsd_est,
                         None,
                         scale=self.softmax_scale,
                         head_num=head_num,
@@ -1087,6 +1091,36 @@ class RainFusionAttentionImpl(AttentionImpl):
                             sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
                     if mask_cache is not None and step_idx is not None and (step_idx > 0 or 0 in refresh_steps):
                         mask_cache[chunk_idx] = (step_idx, mask_cache_key, smask, sct)
+
+                # Opt-in CANN 9.2.1 native npu_block_sparse_attention (BNSD, inner_precise=0) on
+                # mask-refresh calls where Q/K BNSD are ALREADY materialized (beats MindIE-SD BSND
+                # by +0.65 ms/L at sp=0.75 with cos=0.999999).
+                refresh_bsa_raw = os.getenv("VLLM_OMNI_ADABSA_REFRESH_NPU_BSA", "0").strip()
+                if (
+                    q_bnsd_est is not None
+                    and refresh_bsa_raw not in ("", "0", "false", "False")
+                    and q_c.dtype == torch.bfloat16
+                ):
+                    max_sp = 0.80 if refresh_bsa_raw == "1" else float(refresh_bsa_raw)
+                    if eff_sparsity <= max_sp:
+                        import torch_npu
+
+                        out_bnsd, _ = torch_npu.npu_block_sparse_attention(
+                            q_bnsd_est,
+                            k_bnsd_est,
+                            v_c.transpose(1, 2).contiguous(),
+                            smask[:, :, :num_blocks, :num_blocks].to(torch.int8).contiguous(),
+                            [_BLOCK_SIZE, _BLOCK_SIZE],
+                            q_input_layout="BNSD",
+                            kv_input_layout="BNSD",
+                            num_key_value_heads=head_num,
+                            scale_value=self.softmax_scale,
+                            inner_precise=0,
+                            softmax_lse_flag=0,
+                        )
+                        return out_bnsd.transpose(1, 2).contiguous()
+                q_bnsd_est = None
+                k_bnsd_est = None
                 return ada_block_sparse_attention(
                     q_c,
                     k_c,
