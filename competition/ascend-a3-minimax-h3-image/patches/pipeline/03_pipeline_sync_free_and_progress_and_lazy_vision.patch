@@ -1,0 +1,381 @@
+diff --git a/vllm_omni/diffusion/layers/norm.py b/vllm_omni/diffusion/layers/norm.py
+index 5ebe19a..3094e6b 100644
+--- a/vllm_omni/diffusion/layers/norm.py
++++ b/vllm_omni/diffusion/layers/norm.py
+@@ -145,17 +145,27 @@ class RMSNorm(CustomOp):
+         x: torch.Tensor,
+         residual: torch.Tensor | None = None,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        """Normalize NPU inputs, fusing residual addition for matching dtypes."""
+         if not _is_npu_tensor(x):
+             return self.forward_native(x, residual)
+         import torch_npu
+ 
+         if residual is not None:
+-            output, _, updated_residual = torch_npu.npu_add_rms_norm(
+-                x,
+-                residual,
+-                self.weight,
+-                self.variance_epsilon,
+-            )
++            if x.dtype == residual.dtype:
++                output, _, updated_residual = torch_npu.npu_add_rms_norm(
++                    x,
++                    residual,
++                    self.weight,
++                    self.variance_epsilon,
++                )
++                return output, updated_residual
++
++            updated_residual = residual + x
++            output = torch_npu.npu_rms_norm(
++                updated_residual,
++                gamma=self.weight.to(updated_residual.dtype),
++                epsilon=self.variance_epsilon,
++            )[0]
+             return output, updated_residual
+ 
+         output = torch_npu.npu_rms_norm(x, gamma=self.weight, epsilon=self.variance_epsilon)[0]
+diff --git a/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py b/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+index a71a42a..2eb126b 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
++++ b/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+@@ -98,6 +98,23 @@ class MiniMaxH3DenoiseBranch:
+         self.audio_pos_dev = self.audio_pos.to(device)
+         self.update_mask_dev = self.update_mask.to(device)
+         self.audio_update_mask_dev = self.audio_update_mask.to(device)
++        self.update_idx_dev = self.update_mask.nonzero().view(-1).to(device)
++        self.cond_idx_dev = (~self.update_mask).nonzero().view(-1).to(device)
++        self.audio_update_idx_dev = self.audio_update_mask.nonzero().view(-1).to(device)
++        self.audio_cond_idx_dev = (~self.audio_update_mask).nonzero().view(-1).to(device)
++        video_target_pos = self.img_pos[self.update_mask]
++        video_cond_pos = self.img_pos[~self.update_mask]
++        audio_target_pos = self.audio_pos[self.audio_update_mask]
++        audio_cond_pos = self.audio_pos[~self.audio_update_mask]
++        self.video_target_pos_dev = video_target_pos.to(device)
++        self.video_cond_pos_dev = video_cond_pos.to(device)
++        self.audio_target_pos_dev = audio_target_pos.to(device)
++        self.audio_cond_pos_dev = audio_cond_pos.to(device)
++        groups = torch.zeros(seq_len, dtype=torch.long)
++        for group, positions in enumerate((video_target_pos, video_cond_pos, audio_target_pos, audio_cond_pos), 1):
++            groups[positions] = group
++        self.timestep_groups_present = tuple(sorted(set(groups.tolist())))
++        self.timestep_group_dev = groups.to(device)
+         self.x_base = torch.zeros(1, seq_len, MINIMAX_H3_VIDEO_ROW_WIDTH, dtype=torch.float32, device=device)
+         self.audio_x_base = torch.zeros(1, seq_len, MINIMAX_H3_AUDIO_ROW_WIDTH, dtype=torch.float32, device=device)
+         self.text_pos_dev = packed["text_pos"].view(-1).to(torch.long).to(device)
+@@ -195,17 +212,25 @@ class MiniMaxH3DenoiseBranch:
+         x[0].index_copy_(0, self.img_pos_dev, video_rows)
+         audio_x = self.audio_x_base.clone()
+         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
+-        timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
+-        self.fill_timesteps(
+-            timesteps,
+-            t_video=t_video,
+-            t_audio=t_audio,
+-            imgvid_cond_timestep=imgvid_cond_timestep,
+-            audio_ref_cond_timestep=audio_ref_cond_timestep,
+-            video_target_timesteps=video_target_timesteps,
+-            audio_target_timesteps=audio_target_timesteps,
+-        )
+-        unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
++        if video_target_timesteps is None and audio_target_timesteps is None:
++            unique_timesteps, inverse_indices = self._unique_step_timesteps(
++                t_video=t_video,
++                t_audio=t_audio,
++                imgvid_cond_timestep=imgvid_cond_timestep,
++                audio_ref_cond_timestep=audio_ref_cond_timestep,
++            )
++        else:
++            timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
++            self.fill_timesteps(
++                timesteps,
++                t_video=t_video,
++                t_audio=t_audio,
++                imgvid_cond_timestep=imgvid_cond_timestep,
++                audio_ref_cond_timestep=audio_ref_cond_timestep,
++                video_target_timesteps=video_target_timesteps,
++                audio_target_timesteps=audio_target_timesteps,
++            )
++            unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
+         return {
+             **self.static_kwargs,
+             "x": x,
+@@ -214,6 +239,29 @@ class MiniMaxH3DenoiseBranch:
+             "inverse_indices": inverse_indices,
+         }
+ 
++    def _unique_step_timesteps(
++        self,
++        *,
++        t_video: float,
++        t_audio: float,
++        imgvid_cond_timestep: float,
++        audio_ref_cond_timestep: float,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """Sorted unique timesteps and inverse indices without a host-device sync."""
++        audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
++        sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
++        values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
++        unique = sorted({values[group] for group in self.timestep_groups_present})
++        lookup = [unique.index(value) if value in unique else 0 for value in values]
++        unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
++        lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
++        return unique_dev, lookup_dev[self.timestep_group_dev]
++
++    def _upload(self, host: torch.Tensor) -> torch.Tensor:
++        if torch.device(self.device).type == "cuda":
++            host = host.pin_memory()
++        return host.to(self.device, non_blocking=True)
++
+     def fill_timesteps(
+         self,
+         timesteps: torch.Tensor,
+@@ -236,23 +284,22 @@ class MiniMaxH3DenoiseBranch:
+         timestep_groups = (
+             (
+                 "video_target_timesteps",
+-                self.img_pos_dev,
+-                self.update_mask_dev,
++                self.video_target_pos_dev,
++                self.video_cond_pos_dev,
+                 video_target_timesteps,
+                 t_video,
+                 imgvid_cond_timestep,
+             ),
+             (
+                 "audio_target_timesteps",
+-                self.audio_pos_dev,
+-                self.audio_update_mask_dev,
++                self.audio_target_pos_dev,
++                self.audio_cond_pos_dev,
+                 audio_target_timesteps,
+                 t_audio if self.locked_audio_rows is None else 1.0,
+                 audio_ref_cond_timestep,
+             ),
+         )
+-        for name, positions, update_mask, target_timesteps, current_timestep, condition_timestep in timestep_groups:
+-            target_positions = positions[update_mask]
++        for name, target_positions, cond_pos, target_timesteps, current_timestep, condition_timestep in timestep_groups:
+             if target_timesteps is None:
+                 timesteps[target_positions] = current_timestep
+             else:
+@@ -262,7 +309,7 @@ class MiniMaxH3DenoiseBranch:
+                         f"{name} rows {target_timesteps.shape[0]} != target rows {target_positions.shape[0]}"
+                     )
+                 timesteps[target_positions] = target_timesteps
+-            timesteps[positions[~update_mask]] = condition_timestep
++            timesteps[cond_pos] = condition_timestep
+ 
+ 
+ def minimax_h3_prepare_denoise_rows(
+diff --git a/vllm_omni/diffusion/models/minimax_h3/encoder.py b/vllm_omni/diffusion/models/minimax_h3/encoder.py
+index 8ef601e..de42c04 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/encoder.py
++++ b/vllm_omni/diffusion/models/minimax_h3/encoder.py
+@@ -1187,8 +1187,12 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+             self.quant_config = quant_config
+         _validate_encoder_quant_config(quant_config)
+         dtype = torch.bfloat16
+-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+-        self.vision.to(dtype=dtype)
++        # Keep the ~1.2 GiB Qwen3-VL vision tower on CPU at init; T2I requests
++        # never invoke vision, saving ~1.2 GiB HBM per rank. Edit requests move
++        # it on demand inside _encode().
++        with torch.device("cpu"):
++            self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
++            self.vision.to(dtype=dtype)
+         self.text_model = MiniMaxH3Qwen3VLTextModel(
+             encoder_group,
+             config.text_config,
+@@ -1301,7 +1305,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+                 self._omni_non_block_stager = stager
+             stager.load()
+             return
+-        self.vision.to(self.device_target)
+         self.text_model.to(self.device_target)
+ 
+     def offload_to_cpu(self) -> None:
+@@ -1366,6 +1369,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         deepstack_video_embeds: list[torch.Tensor] | None = None
+ 
+         if pixel_values is not None:
++            if not getattr(self, "_omni_layerwise_enabled", False) and next(self.vision.parameters()).device != device:
++                self.vision.to(device)
+             image_embeds, deepstack_image_embeds = self.vision(
+                 pixel_values.to(device, torch.bfloat16),
+                 image_grid_thw.to(device, torch.long),
+@@ -1374,6 +1379,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+             image_mask, _ = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, image_features=image_embeds)
+             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+         if pixel_values_videos is not None:
++            if not getattr(self, "_omni_layerwise_enabled", False) and next(self.vision.parameters()).device != device:
++                self.vision.to(device)
+             video_embeds, deepstack_video_embeds = self.vision(
+                 pixel_values_videos.to(device, torch.bfloat16),
+                 video_grid_thw.to(device, torch.long),
+@@ -1480,7 +1487,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+             raise ValueError("pixel_values and image_grid_thw must be provided together")
+         if (pixel_values_videos is None) != (video_grid_thw is None):
+             raise ValueError("pixel_values_videos and video_grid_thw must be provided together")
+-        if next(self.parameters()).device.type != self.device_target.type:
++        if next(self.text_model.parameters()).device.type != self.device_target.type:
+             raise RuntimeError("call load_to_device() before encode_ids()")
+ 
+         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+diff --git a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3.py b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3.py
+index 08afc93..39ef2d7 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3.py
++++ b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3.py
+@@ -622,6 +622,14 @@ def _dit_rank_world() -> tuple[Any, int, int]:
+     return group, dist.get_rank(group), dist.get_world_size(group)
+ 
+ 
++def _dit_cpu_rank_world() -> tuple[Any, int, int]:
++    """Return the CPU (gloo) group for Python-object collectives (issue #10645)."""
++    if not dist.is_initialized():
++        return None, 0, 1
++    group = get_world_group().cpu_group
++    return group, dist.get_rank(group), dist.get_world_size(group)
++
++
+ def _broadcast_rank0_exception(exc: Exception | None) -> None:
+     """Synchronize a rank-0-only exception across every DiT rank.
+ 
+@@ -633,7 +641,7 @@ def _broadcast_rank0_exception(exc: Exception | None) -> None:
+     rank-0-only work, before any subsequent collective, so all ranks either
+     raise the same error together or all continue.
+     """
+-    group, rank, world_size = _dit_rank_world()
++    group, rank, world_size = _dit_cpu_rank_world()
+     if world_size == 1:
+         if exc is not None:
+             raise exc
+@@ -2866,7 +2874,7 @@ class MiniMaxH3Pipeline(
+         )
+ 
+     def _distribute_media_inputs(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaInput:
+-        group, rank, world_size = _dit_rank_world()
++        group, rank, world_size = _dit_cpu_rank_world()
+         if world_size == 1:
+             assert media is not None
+             return media
+@@ -2888,7 +2896,7 @@ class MiniMaxH3Pipeline(
+     def _broadcast_media_conditioning(
+         self, conditioning: MiniMaxH3EncoderMediaConditioning | None
+     ) -> MiniMaxH3EncoderMediaConditioning:
+-        group, rank, world_size = _dit_rank_world()
++        group, rank, world_size = _dit_cpu_rank_world()
+         if world_size == 1:
+             assert conditioning is not None
+             return conditioning
+@@ -2924,7 +2932,7 @@ class MiniMaxH3Pipeline(
+         return MiniMaxH3EncoderMediaConditioning(**metadata, **tensors)
+ 
+     def _encode_local_media(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaConditioning:
+-        group, rank, world_size = _dit_rank_world()
++        group, rank, world_size = _dit_cpu_rank_world()
+         distributed_video = self.video_vae.is_distributed_enabled()
+         if distributed_video:
+             media = self._distribute_media_inputs(media)
+diff --git a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+index 4518cec..4f0713b 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
++++ b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+@@ -66,6 +66,7 @@ from .denoise_loop import (
+     MINIMAX_H3_AUDIO_ROW_WIDTH,
+     MINIMAX_H3_IMGVID_COND_TIMESTEP,
+     MiniMaxH3DenoiseBranch,
++    minimax_h3_publish_denoise_progress,
+ )
+ from .encoder import MiniMaxH3Qwen3VLEncoder
+ from .image_resize import resize_lanczos_uint8
+@@ -396,12 +397,17 @@ class MiniMaxH3ImagePipeline(
+         self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
+         if self.transformer.arch.audio_enabled:
+             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
++        default_reuse_text = current_omni_platform.is_npu()
++        self._reuse_refined_text = additional.get("minimax_h3_reuse_refined_text", default_reuse_text)
++        if type(self._reuse_refined_text) is not bool:
++            raise ValueError("minimax_h3_reuse_refined_text must be a bool")
+ 
+         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
+         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
+ 
+         dit_group, rank, dit_world = _dit_rank_world()
+         self._dit_rank = rank
++        self._dit_world = dit_world
+         # VAE tiles are spread over every DiT rank; each tile keeps its
+         # single-rank kernels, so outputs do not depend on the rank count.
+         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
+@@ -652,6 +658,11 @@ class MiniMaxH3ImagePipeline(
+                 self.text_encoder.load_to_device()
+                 hidden = self.text_encoder.encode_ids(ids, **vision)
+             hidden = hidden[:text_len]
++        if self.text_encoder_tp_size == self._dit_world and hidden is not None:
++            # Every DiT rank participated in text-encoder TP and already holds
++            # the identical full [text_len, 5120] hidden state; skip redundant
++            # cross-rank broadcast and device round-trip.
++            return hidden.to(dtype=torch.bfloat16), tags
+         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
+         return hidden.cpu(), tags
+ 
+@@ -702,25 +713,39 @@ class MiniMaxH3ImagePipeline(
+         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
+         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
+         deltas = sigma_values[:-1] - sigma_values[1:]
+-        with self.progress_bar(total=num_steps) as progress_bar:
+-            for step in range(num_steps):
+-                check_request_cancellation()
+-                t = 1.0 - sigmas[step]
+-                kwargs = branch.forward_kwargs(
+-                    video_rows=video_rows,
+-                    audio_rows=audio_rows,
+-                    t_video=t,
+-                    t_audio=t,
+-                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+-                    audio_ref_cond_timestep=1.0,
+-                )
+-                # Only the target rows are read back below, and the update
+-                # writes only them, so the anchor rows need neither re-copying
+-                # nor a zeroed velocity.
+-                kwargs["skip_mask_out_condition"] = True
+-                velocity, _ = self.transformer(pdd_step=step, **kwargs)
+-                _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+-                progress_bar.update()
++        refined_text = None
++        if self._reuse_refined_text:
++            from . import minimax_h3_transformer as _h3_tf
++
++            refined_cls = getattr(_h3_tf, "MiniMaxH3RefinedText", None)
++            if refined_cls is not None and not self.training and not torch.is_grad_enabled():
++                refined_text = refined_cls()
++        try:
++            with self.progress_bar(total=num_steps) as progress_bar:
++                for step in range(num_steps):
++                    check_request_cancellation()
++                    minimax_h3_publish_denoise_progress(step, sigmas[step], num_steps)
++                    t = 1.0 - sigmas[step]
++                    kwargs = branch.forward_kwargs(
++                        video_rows=video_rows,
++                        audio_rows=audio_rows,
++                        t_video=t,
++                        t_audio=t,
++                        imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
++                        audio_ref_cond_timestep=1.0,
++                    )
++                    # Only the target rows are read back below, and the update
++                    # writes only them, so the anchor rows need neither re-copying
++                    # nor a zeroed velocity.
++                    kwargs["skip_mask_out_condition"] = True
++                    if refined_text is not None:
++                        velocity, _ = self.transformer(pdd_step=step, refined_text=refined_text, **kwargs)
++                    else:
++                        velocity, _ = self.transformer(pdd_step=step, **kwargs)
++                    _euler_target_step(video_rows, velocity, n_cond, deltas[step])
++                    progress_bar.update()
++        finally:
++            minimax_h3_publish_denoise_progress(None, None, None)
+         return video_rows[n_cond:]
+ 
+     # no_grad, not inference_mode: the runner selects no_grad for layerwise

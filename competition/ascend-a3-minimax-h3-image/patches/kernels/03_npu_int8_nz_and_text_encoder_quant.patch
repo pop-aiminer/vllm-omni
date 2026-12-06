@@ -1,0 +1,138 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+--- a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
++++ b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+@@ -73,7 +73,12 @@
+ from .minimax_h3_transformer import MiniMaxH3DiTModel
+ from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
+ from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
+-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
++from .pipeline_minimax_h3 import (
++    MiniMaxH3Pipeline,
++    _broadcast_tensor,
++    _dit_rank_world,
++    _resolve_minimax_h3_text_encoder_quant_config,
++)
+ 
+ logger = init_logger(__name__)
+ 
+@@ -429,6 +434,7 @@
+             device=self.device,
+             load_model=rank < tp_size,
+             encoder_group=self.text_encoder_group,
++            quant_config=_resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config),
+         )
+         if rank >= tp_size:
+             # Ranks outside the text-encoder TP group hold no encoder weights.
+diff --git a/vllm_omni/quantization/int8_config.py b/vllm_omni/quantization/int8_config.py
+--- a/vllm_omni/quantization/int8_config.py
++++ b/vllm_omni/quantization/int8_config.py
+@@ -6,6 +6,7 @@
+ on CUDA and NPU platforms.
+ """
+ 
++import os
+ from collections.abc import Callable
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+@@ -493,6 +494,33 @@
+         return self.int8_linear.apply_weights(layer, x, bias)
+ 
+ 
++def _maybe_cast_npu_int8_nz(
++    qweight_nk: torch.Tensor | None,
++    qweight_kn: torch.Tensor,
++    *,
++    allow_nz: bool = True,
++) -> torch.Tensor:
++    """Optionally cast resident NPU int8 weight to FRACTAL_NZ (format 29).
++
++    Gated on ``VLLM_OMNI_NPU_INT8_NZ=1`` and ``ALLOW_INTERNAL_FORMAT=enable``.
++    ``VLLM_OMNI_NPU_INT8_NZ_LAYOUT`` defaults to ``nk_t`` (cast [N, K] then
++    transpose view, up to 2.09x vs BF16 on Ascend910_9382); ``kn`` casts [K, N].
++    """
++    if (
++        not allow_nz
++        or os.getenv("VLLM_OMNI_NPU_INT8_NZ", "0") != "1"
++        or qweight_kn.device.type != "npu"
++        or torch_npu is None
++    ):
++        return qweight_kn
++    if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"enable":
++        return qweight_kn
++    layout = os.getenv("VLLM_OMNI_NPU_INT8_NZ_LAYOUT", "nk_t").lower()
++    if layout == "nk_t" and qweight_nk is not None and qweight_nk.device.type == "npu":
++        return torch_npu.npu_format_cast(qweight_nk.contiguous(), 29).t()
++    return torch_npu.npu_format_cast(qweight_kn, 29)
++
++
+ class NPUInt8LinearMethod(BaseInt8LinearMethod):
+     """
+     NPU Linear method for Int8
+@@ -511,7 +539,9 @@
+         super().create_weights(layer, *args, **kwargs)
+ 
+     def process_weights_after_loading(self, layer: Module) -> None:
+-        layer.weight.data = layer.weight.data.t().contiguous()
++        w_nk = layer.weight.data
++        w_kn = w_nk.t().contiguous()
++        layer.weight.data = _maybe_cast_npu_int8_nz(w_nk, w_kn, allow_nz=True)
+         layer.weight_scale.data = layer.weight_scale.data.squeeze()
+ 
+     def apply(
+@@ -603,9 +633,19 @@
+             initialize_single_dummy_weight(layer.weight)
+ 
+         weight = layer.weight
+-        qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
+-
+-        qweight = qweight.t().contiguous()
++        orig_device = weight.device
++        if orig_device.type != "npu":
++            npu_dev = torch.device("npu", torch.npu.current_device())
++            qweight_nk, weight_scale = torch_npu.npu_dynamic_quant(weight.to(npu_dev))
++            qweight = qweight_nk.t().contiguous().to(orig_device)
++            weight_scale = weight_scale.to(orig_device)
++        else:
++            qweight_nk, weight_scale = torch_npu.npu_dynamic_quant(weight)
++            qweight = _maybe_cast_npu_int8_nz(
++                qweight_nk,
++                qweight_nk.t().contiguous(),
++                allow_nz=not self._offload_after_quant,
++            )
+ 
+         # Update layer with new values.
+         replace_parameter(layer, "weight", qweight)
+diff --git a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+--- a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
++++ b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+@@ -1172,6 +1172,30 @@
+             )
+             default_weight_loader(params["rope.inv_freq"], rope)
+             loaded.add("rope.inv_freq")
++        import os as _os
++
++        if _os.getenv("VLLM_OMNI_NPU_BF16_NZ", "0") == "1":
++            from vllm_omni.platforms import current_omni_platform
++
++            if current_omni_platform.is_npu():
++                import torch_npu
++                from vllm.model_executor.layers.linear import LinearBase
++
++                if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable":
++                    converted = 0
++                    for module in self.modules():
++                        weight = getattr(module, "weight", None)
++                        if (
++                            isinstance(module, LinearBase)
++                            and weight is not None
++                            and weight.device.type == "npu"
++                            and weight.dtype == torch.bfloat16
++                            and weight.ndim == 2
++                        ):
++                            weight.data = torch_npu.npu_format_cast(weight.data, 29)
++                            converted += 1
++                    if converted:
++                        logger.info("MiniMax-H3 NZ weights: converted %d resident BF16 linear weights", converted)
+         return loaded
+ 
+     @staticmethod

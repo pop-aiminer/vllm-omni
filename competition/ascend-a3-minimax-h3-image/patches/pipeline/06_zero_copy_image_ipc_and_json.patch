@@ -1,0 +1,472 @@
+diff --git a/vllm_omni/diffusion/ipc.py b/vllm_omni/diffusion/ipc.py
+index 08b6fdf..60a3d54 100644
+--- a/vllm_omni/diffusion/ipc.py
++++ b/vllm_omni/diffusion/ipc.py
+@@ -233,7 +233,7 @@ def _tensor_to_shm(
+         if created is not None:
+             created.append(handle)
+         return handle
+-    if d2h_stream is not None:
++    if d2h_stream is not None and tensor.device.type != "cpu":
+         # Non-blocking D2H: copy on side stream to pinned CPU memory.
+         old_stream = torch.accelerator.current_stream()
+         torch.accelerator.set_stream(d2h_stream)
+@@ -255,6 +255,7 @@ def _tensor_to_shm(
+         if original_dtype == torch.bfloat16:
+             tensor = tensor.to(torch.float32)
+     handle = _array_to_shm(tensor.numpy())
++    handle["borrow_on_unpack"] = True
+     handle.update(
+         {
+             "__tensor_shm__": True,
+diff --git a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+index 4f0713b..8a4c350 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
++++ b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+@@ -306,7 +306,14 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
+             arrays = images.cpu().permute(0, 2, 3, 1).contiguous().numpy()
+         if output_type == "np":
+             return arrays
+-        return [Image.fromarray(array) for array in arrays]
++        try:
++            from vllm_omni.entrypoints.openai.image_api_utils import LazyArrayImage
++        except Exception:
++            return [Image.fromarray(array) for array in arrays]
++        return [
++            LazyArrayImage(array, mode="RGB") if array.ndim == 3 and array.shape[-1] == 3 else Image.fromarray(array)
++            for array in arrays
++        ]
+ 
+     return post_process_func
+ 
+diff --git a/vllm_omni/distributed/omni_connectors/utils/serialization.py b/vllm_omni/distributed/omni_connectors/utils/serialization.py
+index 864c08d..89fd334 100644
+--- a/vllm_omni/distributed/omni_connectors/utils/serialization.py
++++ b/vllm_omni/distributed/omni_connectors/utils/serialization.py
+@@ -308,6 +308,13 @@ class OmniMsgpackDecoder:
+         shape = obj["shape"]
+         data = obj["data"]
+         arr = np.frombuffer(data, dtype=np.uint8).reshape(shape)
++        if mode in ("L", "RGB", "RGBA"):
++            try:
++                from vllm_omni.entrypoints.openai.image_api_utils import LazyArrayImage
++
++                return LazyArrayImage(arr, mode=mode)
++            except Exception:
++                pass
+         return Image.fromarray(arr, mode=mode)
+ 
+     def _decode_completion_output(self, obj: dict[str, Any]) -> CompletionOutput:
+diff --git a/vllm_omni/entrypoints/openai/api_server.py b/vllm_omni/entrypoints/openai/api_server.py
+index cd05967..043f9e5 100644
+--- a/vllm_omni/entrypoints/openai/api_server.py
++++ b/vllm_omni/entrypoints/openai/api_server.py
+@@ -132,6 +132,7 @@ from vllm_omni.entrypoints.openai.errors import (
+ )
+ from vllm_omni.entrypoints.openai.image_api_utils import (
+     SUPPORTED_LAYERED_RESOLUTIONS,
++    build_image_json_body,
+     encode_image_base64_with_compression,
+     parse_size,
+     validate_layered_layers,
+@@ -2264,6 +2265,63 @@ def _build_image_generation_response(
+     return response
+ 
+ 
++def _build_image_generation_http_response(
++    *,
++    images: list[Image.Image],
++    request: ImageGenerationRequest,
++    stage_durations: Any,
++    peak_memory_mb: Any,
++    response_metrics: Any = None,
++) -> Response | ImageGenerationResponse | StreamingResponse:
++    """Build and serialize an image generation response without extra 64 MiB copies."""
++    if request.response_format == ResponseFormat.FILE or not images:
++        return _image_json_response(
++            _build_image_generation_response(
++                images=images,
++                request=request,
++                stage_durations=stage_durations,
++                peak_memory_mb=peak_memory_mb,
++                response_metrics=response_metrics,
++            )
++        )
++    try:
++        import orjson
++    except ImportError:
++        return _build_image_generation_response(
++            images=images,
++            request=request,
++            stage_durations=stage_durations,
++            peak_memory_mb=peak_memory_mb,
++            response_metrics=response_metrics,
++        )
++
++    output_format = _choose_output_format(request.output_format or "png", None)
++    nonce = random_uuid()
++    placeholders = [f"__VLLM_OMNI_B64_SLOT_{idx}_{nonce}__" for idx in range(len(images))]
++    response_kwargs: dict[str, Any] = {
++        "created": int(time.time()),
++        "data": [ImageData(b64_json=token, revised_prompt=None) for token in placeholders],
++        "output_format": output_format,
++        "metrics": _build_image_response_metrics(
++            response_metrics=response_metrics,
++            stage_durations=stage_durations,
++            peak_memory_mb=peak_memory_mb,
++        ),
++    }
++    size = _generated_size_str(images, request.size)
++    if size is not None:
++        response_kwargs["size"] = size
++    template = orjson.dumps(ImageGenerationResponse(**response_kwargs).model_dump(mode="json"))
++    body = build_image_json_body(
++        template,
++        [token.encode("ascii") for token in placeholders],
++        images,
++        output_format=output_format,
++        output_compression=request.output_compression,
++    )
++    return Response(content=body, media_type="application/json")
++
++
+ @router.post(
+     "/v1/images/generations",
+     dependencies=[Depends(validate_json_request)],
+@@ -2482,14 +2540,12 @@ async def generate_images(
+         # Offload CPU-heavy PNG + base64 + JSON response encoding off the event
+         # loop so concurrent requests keep feeding the diffusion workers.
+         return await asyncio.to_thread(
+-            lambda: _image_json_response(
+-                _build_image_generation_response(
+-                    images=images,
+-                    request=request,
+-                    stage_durations=stage_durations,
+-                    peak_memory_mb=peak_memory_mb,
+-                    response_metrics=response_metrics,
+-                )
++            lambda: _build_image_generation_http_response(
++                images=images,
++                request=request,
++                stage_durations=stage_durations,
++                peak_memory_mb=peak_memory_mb,
++                response_metrics=response_metrics,
+             )
+         )
+ 
+diff --git a/vllm_omni/entrypoints/openai/image_api_utils.py b/vllm_omni/entrypoints/openai/image_api_utils.py
+index 0a3b6fc..b742bf0 100644
+--- a/vllm_omni/entrypoints/openai/image_api_utils.py
++++ b/vllm_omni/entrypoints/openai/image_api_utils.py
+@@ -24,6 +24,7 @@ See ``openai/README.md`` and ``images/README.md`` (utils vs helpers, no overlap)
+ import io
+ import os
+ import struct
++import threading
+ import zlib
+ from concurrent.futures import ThreadPoolExecutor
+ 
+@@ -31,6 +32,61 @@ import numpy as np
+ import PIL.Image
+ import pybase64 as base64
+ 
++
++class LazyArrayImage(PIL.Image.Image):
++    """Zero-copy ``PIL.Image.Image`` backed by a contiguous ``uint8`` array.
++
++    Defers Pillow's eager RGB->RGBX C-buffer conversion (48 MiB -> 64 MiB at
++    4096x4096) until a Pillow pixel operation actually invokes ``load()`` or
++    accesses ``.im``. Fast paths (``encode_png_uncompressed``,
++    ``OmniMsgpackEncoder``, ``np.asarray``) read the backing array directly
++    without copying.
++    """
++
++    def __init__(self, array: np.ndarray, mode: str = "RGB") -> None:
++        super().__init__()
++        arr = np.ascontiguousarray(array, dtype=np.uint8)
++        self._array: np.ndarray | None = arr
++        self._mode = mode
++        h, w = arr.shape[:2]
++        self._size = (int(w), int(h))
++
++    def _materialize(self) -> None:
++        if self._im is None and self._array is not None:
++            materialized = PIL.Image.fromarray(self._array, mode=self._mode)
++            self._im = materialized._im
++            self._mode = materialized._mode
++            self._size = materialized._size
++
++    @property
++    def im(self):
++        self._materialize()
++        return super().im
++
++    @im.setter
++    def im(self, value) -> None:
++        self._im = value
++
++    def load(self):
++        self._materialize()
++        return super().load()
++
++    @property
++    def __array_interface__(self):
++        if self._im is None and self._array is not None:
++            return self._array.__array_interface__
++        return super().__array_interface__
++
++    def tobytes(self, encoder_name: str = "raw", *args):
++        if encoder_name == "raw" and not args and self._im is None and self._array is not None:
++            return self._array.tobytes()
++        self._materialize()
++        return super().tobytes(encoder_name, *args)
++
++    def close(self) -> None:
++        self._array = None
++        super().close()
++
+ SUPPORTED_LAYERED_RESOLUTIONS = (640, 1024)
+ SUPPORTED_LAYERED_LAYERS_RANGE = range(2, 11)
+ 
+@@ -129,10 +185,9 @@ def encode_image_base64_with_compression(
+     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
+         # Level 0 stores the image uncompressed; PIL still runs per-row
+         # adaptive filtering, which cannot shrink stored data.
+-        return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
++        return base64.b64encode_as_string(encode_png_uncompressed(image))
+     image.save(buffer, format=pil_format, **save_kwargs)
+-    buffer.seek(0)
+-    return base64.b64encode(buffer.read()).decode("utf-8")
++    return base64.b64encode_as_string(buffer.getbuffer())
+ 
+ 
+ # PIL mode -> (PNG color type, channels) for 8-bit images.
+@@ -141,6 +196,8 @@ _STORED_BLOCK = 65535
+ _IDAT_CHUNK = 8 << 20
+ _PNG_THREADS = min(16, max(8, os.cpu_count() or 8))
+ _PNG_POOL: ThreadPoolExecutor | None = None
++_PNG_SCRATCH_LOCK = threading.Lock()
++_PNG_SCRATCH_BUF: np.ndarray | None = None
+ _MOD_ADLER = 65521
+ 
+ 
+@@ -153,8 +210,9 @@ def _png_pool() -> ThreadPoolExecutor:
+ 
+ def _drop_png_pool_after_fork() -> None:
+     # A forked child inherits the pool reference without its worker threads.
+-    global _PNG_POOL
++    global _PNG_POOL, _PNG_SCRATCH_BUF
+     _PNG_POOL = None
++    _PNG_SCRATCH_BUF = None
+ 
+ 
+ if hasattr(os, "register_at_fork"):
+@@ -188,13 +246,14 @@ def _parallel_ranges(fn, total: int) -> None:
+     list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
+ 
+ 
+-def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+-    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
++def _encode_png_uncompressed_into(
++    image: PIL.Image.Image,
++    scratch: np.ndarray | None = None,
++) -> tuple[np.ndarray, int]:
++    """Encode an 8-bit L/RGB/RGBA image into a caller-supplied or new uint8 array.
+ 
+-    Every scanline uses filter type None and the zlib stream holds row-aligned
+-    stored deflate blocks written directly into the final IDAT buffer in one
+-    parallel pass with parallel Adler-32 and CRC-32 checksums. Decodes
+-    bit-identically to ``image`` while cutting temporary buffers from 3x to 1x.
++    Returns ``(buffer, nbytes)`` where ``buffer[:nbytes]`` holds the complete
++    uncompressed PNG byte stream.
+     """
+     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
+     width, height = image.size
+@@ -221,9 +280,13 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+             payload_len = (2 if ci == 0 else 0) + (r1 - r0) * row_bytes + 5 * n_blk + (4 if ci == chunks - 1 else 0)
+             chunk_specs.append((ci, pos, b0, b1, payload_len))
+             pos += 8 + payload_len + 4
+-        output = np.empty(pos + len(end), dtype=np.uint8)
++        total_bytes = pos + len(end)
++        if scratch is not None and scratch.size >= total_bytes:
++            output = scratch[:total_bytes]
++        else:
++            output = np.empty(total_bytes, dtype=np.uint8)
+         output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
+-        output[pos:] = np.frombuffer(end, dtype=np.uint8)
++        output[pos:total_bytes] = np.frombuffer(end, dtype=np.uint8)
+         idat_crc = zlib.crc32(b"IDAT")
+         adlers = [1] * chunks
+         raw_lens = [0] * chunks
+@@ -275,7 +338,7 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+         output[out_pos + 8 + payload_len : out_pos + 12 + payload_len] = np.frombuffer(
+             struct.pack(">I", crc), dtype=np.uint8
+         )
+-        return output.data.cast("B")
++        return output, total_bytes
+ 
+     pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
+     raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
+@@ -317,9 +380,10 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+     head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+     end = _png_chunk(b"IEND", b"")
+     chunks = -(-stream.size // _IDAT_CHUNK)
+-    output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
++    total_bytes = len(head) + stream.size + 12 * chunks + len(end)
++    output = np.empty(total_bytes, dtype=np.uint8)
+     output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
+-    output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
++    output[total_bytes - len(end) :] = np.frombuffer(end, dtype=np.uint8)
+     idat_crc = zlib.crc32(b"IDAT")
+ 
+     def write_chunk(index: int) -> None:
+@@ -334,7 +398,148 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+         )
+ 
+     list(_png_pool().map(write_chunk, range(chunks)))
+-    return output.data.cast("B")
++    return output, total_bytes
++
++
++def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
++    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
++
++    Every scanline uses filter type None and the zlib stream holds row-aligned
++    stored deflate blocks written directly into the final IDAT buffer in one
++    parallel pass with parallel Adler-32 and CRC-32 checksums. Decodes
++    bit-identically to ``image`` while cutting temporary buffers from 3x to 1x.
++    """
++    output, total_bytes = _encode_png_uncompressed_into(image, scratch=None)
++    return output[:total_bytes].data.cast("B")
++
++
++def b64encode_parallel_into(src: memoryview | bytes | bytearray, dst: memoryview) -> int:
++    """Parallel base64-encode ``src`` directly into ``dst`` (bit-exact with pybase64)."""
++    src_mv = memoryview(src).cast("B")
++    total = len(src_mv)
++    if total == 0:
++        return 0
++    out_len = ((total + 2) // 3) * 4
++    if total < (1 << 20):
++        enc = base64.b64encode(src_mv)
++        dst[: len(enc)] = enc
++        return len(enc)
++    chunk_in = max(3, ((total // _PNG_THREADS) // 3) * 3)
++    specs: list[tuple[int, int, int]] = []
++    pos = 0
++    while pos < total:
++        nxt = min(total, pos + chunk_in)
++        if total - nxt < chunk_in // 2:
++            nxt = total
++        specs.append((pos, nxt, (pos // 3) * 4))
++        pos = nxt
++
++    def encode_slice(spec: tuple[int, int, int]) -> None:
++        s0, s1, d0 = spec
++        enc = base64.b64encode(src_mv[s0:s1])
++        dst[d0 : d0 + len(enc)] = enc
++
++    list(_png_pool().map(encode_slice, specs))
++    return out_len
++
++
++def _encode_image_raw_bytes(
++    image: PIL.Image.Image,
++    *,
++    output_format: str,
++    output_compression: int,
++    scratch: np.ndarray | None = None,
++) -> tuple[memoryview, np.ndarray | None]:
++    image = prepare_image_for_output_format(image, output_format)
++    pil_format = "jpeg" if output_format == "jpg" else output_format
++    save_kwargs: dict[str, int] = {}
++    if output_format in ("jpg", "jpeg", "webp"):
++        save_kwargs["quality"] = output_compression
++    elif output_format == "png":
++        save_kwargs["compress_level"] = max(0, min(9, 9 - output_compression // 11))
++    if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
++        buf, nbytes = _encode_png_uncompressed_into(image, scratch=scratch)
++        return buf[:nbytes].data.cast("B"), buf
++    bio = io.BytesIO()
++    image.save(bio, format=pil_format, **save_kwargs)
++    return bio.getbuffer(), None
++
++
++def build_image_json_body(
++    template: bytes,
++    placeholders: list[bytes],
++    images: list[PIL.Image.Image],
++    *,
++    output_format: str,
++    output_compression: int,
++) -> memoryview:
++    """Splice parallel base64-encoded image payloads directly into a JSON body.
++
++    Produces a contiguous ``memoryview`` byte-for-byte identical to serializing
++    ``ImageGenerationResponse`` with ``orjson.dumps``, without allocating an
++    intermediate 64 MiB Python ``str`` or scanning base64 ASCII for JSON escapes.
++    """
++    global _PNG_SCRATCH_BUF
++
++    segments: list[bytes] = []
++    cursor = 0
++    for token in placeholders:
++        idx = template.find(token, cursor)
++        if idx < 0:
++            raise ValueError("Placeholder token missing from serialized JSON template")
++        segments.append(template[cursor:idx])
++        cursor = idx + len(token)
++    segments.append(template[cursor:])
++
++    if len(images) == 1:
++        use_scratch = _PNG_SCRATCH_LOCK.acquire(blocking=False)
++        try:
++            scratch = _PNG_SCRATCH_BUF if use_scratch else None
++            raw_mv, used_buf = _encode_image_raw_bytes(
++                images[0],
++                output_format=output_format,
++                output_compression=output_compression,
++                scratch=scratch,
++            )
++            if use_scratch and used_buf is not None and (_PNG_SCRATCH_BUF is None or used_buf.size > _PNG_SCRATCH_BUF.size):
++                _PNG_SCRATCH_BUF = used_buf
++            b64_len = ((len(raw_mv) + 2) // 3) * 4
++            seg0, seg1 = segments[0], segments[1]
++            total_len = len(seg0) + b64_len + len(seg1)
++            out = np.empty(total_len, dtype=np.uint8)
++            out_mv = out.data.cast("B")
++            out_mv[: len(seg0)] = seg0
++            b64encode_parallel_into(raw_mv, out_mv[len(seg0) : len(seg0) + b64_len])
++            out_mv[len(seg0) + b64_len :] = seg1
++            return out_mv
++        finally:
++            if use_scratch:
++                _PNG_SCRATCH_LOCK.release()
++
++    raw_payloads = [
++        _encode_image_raw_bytes(
++            img,
++            output_format=output_format,
++            output_compression=output_compression,
++            scratch=None,
++        )[0]
++        for img in images
++    ]
++    b64_lens = [((len(raw) + 2) // 3) * 4 for raw in raw_payloads]
++    total_len = sum(len(seg) for seg in segments) + sum(b64_lens)
++    out = np.empty(total_len, dtype=np.uint8)
++    out_mv = out.data.cast("B")
++    pos = 0
++    for seg, raw_mv, b64_len in zip(segments, raw_payloads, b64_lens):
++        if seg:
++            out_mv[pos : pos + len(seg)] = seg
++            pos += len(seg)
++        b64encode_parallel_into(raw_mv, out_mv[pos : pos + b64_len])
++        pos += b64_len
++    tail = segments[-1]
++    if tail:
++        out_mv[pos : pos + len(tail)] = tail
++    return out_mv
+ 
+ 
+ def _png_chunk(tag: bytes, data: bytes) -> bytes:

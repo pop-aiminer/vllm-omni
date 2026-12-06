@@ -1,0 +1,59 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/image_vae.py b/vllm_omni/diffusion/models/minimax_h3/image_vae.py
+--- a/vllm_omni/diffusion/models/minimax_h3/image_vae.py
++++ b/vllm_omni/diffusion/models/minimax_h3/image_vae.py
+@@ -694,14 +694,34 @@
+     return dist.get_world_size(group), dist.get_rank(group)
+ 
+ 
++def _run_local_tiles(tiles: list[torch.Tensor], fn) -> list[torch.Tensor]:
++    if hasattr(fn, "map"):
++        return fn.map(tiles)
++    if not tiles:
++        return []
++    batch_size = int(os.getenv("VLLM_OMNI_VAE_TILE_BATCH", "1") or "1")
++    if (
++        batch_size > 1
++        and tiles[0].device.type == "npu"
++        and tiles[0].shape[0] == 1
++        and all(t.shape == tiles[0].shape for t in tiles)
++    ):
++        outputs: list[torch.Tensor] = []
++        for start in range(0, len(tiles), batch_size):
++            packed = torch.cat(tiles[start : start + batch_size], dim=0)
++            outputs.extend(fn(packed).split(1, dim=0))
++        return outputs
++    return [fn(tile) for tile in tiles]
++
++
+ def _run_tiles(tiles: list[torch.Tensor], fn, group: Any) -> list[torch.Tensor]:
+     """``[fn(tile) for tile in tiles]``, with tiles assigned round-robin over ``group``."""
+     world, rank = _group_world(group)
+     if world == 1 or len(tiles) < world:
+         # Fewer tiles than ranks: every rank runs the whole grid locally.
+-        return fn.map(tiles) if hasattr(fn, "map") else [fn(tile) for tile in tiles]
++        return _run_local_tiles(tiles, fn)
+     mine = [tiles[index] for index in range(rank, len(tiles), world)]
+-    local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
++    local = _run_local_tiles(mine, fn)
+     shape, dtype = local[0].shape, local[0].dtype
+     if any(output.shape != shape or output.dtype != dtype for output in local):
+         raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+diff --git a/vllm_omni/diffusion/layers/fused_qk_norm_rope.py b/vllm_omni/diffusion/layers/fused_qk_norm_rope.py
+--- a/vllm_omni/diffusion/layers/fused_qk_norm_rope.py
++++ b/vllm_omni/diffusion/layers/fused_qk_norm_rope.py
+@@ -598,10 +598,13 @@
+     """Apply H3's rotary dimensions through Ascend's fused rotary kernel."""
+     import torch_npu
+ 
+-    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
++    x_rot = x[..., :rotary_dim]
+     cos, sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim) if cos_sin is None else cos_sin
+     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
+-    return torch.cat((x_rot, x_pass), dim=-1)
++    if os.getenv("VLLM_OMNI_NPU_ROPE_INPLACE", "0") == "1":
++        x[..., :rotary_dim].copy_(x_rot)
++        return x
++    return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1)
+ 
+ 
+ def _npu_qk_norm_rope(

@@ -1,0 +1,162 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/image_vae.py b/vllm_omni/diffusion/models/minimax_h3/image_vae.py
+--- a/vllm_omni/diffusion/models/minimax_h3/image_vae.py
++++ b/vllm_omni/diffusion/models/minimax_h3/image_vae.py
+@@ -18,6 +18,7 @@
+ 
+ import json
+ import math
++import os
+ from collections.abc import Sequence
+ from pathlib import Path
+ from typing import Any
+@@ -180,16 +181,36 @@
+     return torch.cat((-x2, x1), dim=-1)
+ 
+ 
++def _vae_npu_fused_enabled(x: torch.Tensor) -> bool:
++    return x.device.type == "npu" and os.getenv("VLLM_OMNI_VAE_NPU_FUSED", "1") != "0"
++
++
+ def _apply_rope(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+-    cos, sin = cos.to(t.dtype), sin.to(t.dtype)
++    if cos.dtype != t.dtype:
++        cos = cos.to(t.dtype)
++    if sin.dtype != t.dtype:
++        sin = sin.to(t.dtype)
+     rot = cos.shape[-1]
+     t_rot, t_pass = t[..., :rot], t[..., rot:]
++    if _vae_npu_fused_enabled(t):
++        import torch_npu
++
++        rotated = torch_npu.npu_rotary_mul(t_rot, cos, sin)
++        return torch.cat((rotated, t_pass), dim=-1)
+     rotated = t_rot * cos
+     rotated.add_(_rotate_half(t_rot) * sin)
+     return torch.cat((rotated, t_pass), dim=-1)
+ 
+ 
+-def _fp32_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
++def _fp32_norm(norm: nn.Module, x: torch.Tensor, *, fallback_weight: torch.Tensor | None = None) -> torch.Tensor:
++    if _vae_npu_fused_enabled(x) and isinstance(norm, nn.RMSNorm):
++        import torch_npu
++
++        weight = norm.weight if norm.weight is not None else fallback_weight
++        if weight is not None:
++            if weight.dtype != x.dtype:
++                weight = weight.to(x.dtype)
++            return torch_npu.npu_rms_norm(x, weight, epsilon=float(norm.eps or 1e-5))[0]
+     # The released decoder runs its ViT norms in FP32 and casts back.
+     return norm(x.float()).to(x.dtype)
+ 
+@@ -199,19 +220,43 @@
+         super().__init__()
+         self.heads = heads
+         self.dim_head = dim_head
++        self.scale = dim_head**-0.5
+         dim = heads * dim_head
+         self.norm_q = nn.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
+         self.norm_k = nn.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
+         self.to_qkv = nn.Linear(dim, 3 * dim)
+         self.to_out = nn.Linear(dim, dim)
++        self._npu_qk_ones: torch.Tensor | None = None
++
++    def _get_npu_qk_ones(self, x: torch.Tensor) -> torch.Tensor:
++        buf = self._npu_qk_ones
++        if buf is None or buf.device != x.device or buf.dtype != x.dtype:
++            buf = torch.ones((self.dim_head,), device=x.device, dtype=x.dtype)
++            self._npu_qk_ones = buf
++        return buf
+ 
+     def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+         batch, seq, _ = x.shape
+         # Per-head interleaved [q | k | v] layout.
+         qkv = self.to_qkv(x).view(batch, seq, self.heads, 3 * self.dim_head)
+         q, k, v = torch.chunk(qkv, 3, dim=-1)
+-        q = _apply_rope(_fp32_norm(self.norm_q, q), *rope)
+-        k = _apply_rope(_fp32_norm(self.norm_k, k), *rope)
++        qk_ones = self._get_npu_qk_ones(q) if _vae_npu_fused_enabled(q) else None
++        q = _apply_rope(_fp32_norm(self.norm_q, q, fallback_weight=qk_ones), *rope)
++        k = _apply_rope(_fp32_norm(self.norm_k, k, fallback_weight=qk_ones), *rope)
++        if _vae_npu_fused_enabled(q) and os.getenv("VLLM_OMNI_VAE_NPU_FA", "0") == "1":
++            import torch_npu
++
++            out = torch_npu.npu_fusion_attention(
++                q,
++                k,
++                v,
++                self.heads,
++                "BSND",
++                scale=self.scale,
++                pre_tockens=2147483647,
++                next_tockens=2147483647,
++            )[0]
++            return self.to_out(out.reshape(batch, seq, -1))
+         out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+         return self.to_out(out.transpose(1, 2).reshape(batch, seq, -1))
+ 
+@@ -224,7 +269,12 @@
+         self.w2 = nn.Linear(inner, dim)
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        gate, up = self.w1(x).chunk(2, dim=-1)
++        w1_out = self.w1(x)
++        if _vae_npu_fused_enabled(w1_out):
++            import torch_npu
++
++            return self.w2(torch_npu.npu_swiglu(w1_out, dim=-1))
++        gate, up = w1_out.chunk(2, dim=-1)
+         return self.w2(F.silu(gate).mul_(up))
+ 
+ 
+@@ -288,13 +338,24 @@
+         num_patches = hidden.shape[1]
+         suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
+         hidden = torch.cat([hidden, *suffix], dim=1)
+-        ids = _token_ids_2d(height, width, x.device, x.dtype)
+-        ids = torch.cat([ids, ids.new_zeros(1, hidden.shape[1] - num_patches, 2)], dim=1)
+         rope_dtype = (
+             torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else hidden.dtype
+         )
+-        cos, sin = self.pos_embed(ids)
+-        rope = (cos.to(rope_dtype), sin.to(rope_dtype))
++        suffix_len = hidden.shape[1] - num_patches
++        rope_cache = getattr(self, "_rope_cache", None)
++        if rope_cache is None:
++            rope_cache = {}
++            self._rope_cache = rope_cache
++        rope_key = (height, width, suffix_len, str(x.device), rope_dtype)
++        rope = rope_cache.get(rope_key)
++        if rope is None:
++            ids = _token_ids_2d(height, width, x.device, x.dtype)
++            ids = torch.cat([ids, ids.new_zeros(1, suffix_len, 2)], dim=1)
++            cos, sin = self.pos_embed(ids)
++            rope = (cos.to(rope_dtype).contiguous(), sin.to(rope_dtype).contiguous())
++            if len(rope_cache) >= 8:
++                rope_cache.pop(next(iter(rope_cache)))
++            rope_cache[rope_key] = rope
+         for block in self.transformer_blocks:
+             hidden = block(hidden, rope)
+         hidden = self.norm_out(hidden)
+@@ -504,7 +565,22 @@
+                 module.to(dtype)
+                 for m in ropes:
+                     m.restore_fp32_inv_freq()
++                if hasattr(self.decoder, "_rope_cache"):
++                    self.decoder._rope_cache.clear()
+                 self._decode_graphs = None
++        if self.device.type == "npu":
++            # Pre-populate affine-free QK norm gamma buffers outside graph capture.
++            for m in self.decoder.modules():
++                if isinstance(m, _Attention):
++                    m._npu_qk_ones = torch.ones((m.dim_head,), device=self.device, dtype=dtype)
++            if os.getenv("VLLM_OMNI_VAE_NPU_NZ", "0") == "1" and not getattr(self, "_vae_nz_applied", False):
++                import torch_npu
++
++                if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable":
++                    for m in self.decoder.modules():
++                        if isinstance(m, nn.Linear) and m.weight.device.type == "npu" and m.weight.dtype == dtype:
++                            m.weight.data = torch_npu.npu_format_cast(m.weight.data, 29)
++                    self._vae_nz_applied = True
+ 
+     @torch.inference_mode()
+     def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:

@@ -1,0 +1,442 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/image_vae.py b/vllm_omni/diffusion/models/minimax_h3/image_vae.py
+index 9eeb6aa..46e5a13 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/image_vae.py
++++ b/vllm_omni/diffusion/models/minimax_h3/image_vae.py
+@@ -341,8 +341,84 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
+     return blended
+ 
+ 
++def _assemble_tiles_uniform(
++    rows: list[list[torch.Tensor]],
++    yo: int,
++    xo: int,
++) -> torch.Tensor:
++    """Vectorized bit-exact tile assembly for uniform tile sizes and overlaps.
++
++    Eliminates the O(R*C) nested _blend() Python loop (~840 blends / ~6,700
++    small kernel launches for 4096x4096 21x21 tiles) while preserving the exact
++    vertical-then-horizontal linear blending semantics against unmodified
++    neighbor tiles.
++    """
++    n_rows, n_cols = len(rows), len(rows[0])
++    sample = rows[0][0]
++    prefix = sample.shape[:-2]
++    tile_h, tile_w = sample.shape[-2], sample.shape[-1]
++    grid = torch.stack([torch.stack(row, dim=0) for row in rows], dim=0)
++    work = grid.clone()
++    if n_rows > 1 and yo > 0:
++        pos_y = torch.arange(yo, device=sample.device, dtype=sample.dtype)
++        wy_a = (1 - pos_y / yo).view(*([1] * (grid.ndim - 2)), yo, 1)
++        wy_b = (pos_y / yo).view(*([1] * (grid.ndim - 2)), yo, 1)
++        blended_y = grid[:-1, ..., tile_h - yo :, :] * wy_a
++        blended_y.add_(grid[1:, ..., :yo, :] * wy_b)
++        work[1:, ..., :yo, :] = blended_y
++    if n_cols > 1 and xo > 0:
++        pos_x = torch.arange(xo, device=sample.device, dtype=sample.dtype)
++        wx_a = (1 - pos_x / xo).view(*([1] * (grid.ndim - 1)), xo)
++        wx_b = (pos_x / xo).view(*([1] * (grid.ndim - 1)), xo)
++        blended_x = grid[:, :-1, ..., tile_w - xo :] * wx_a
++        blended_x.add_(work[:, 1:, ..., :xo] * wx_b)
++        work[:, 1:, ..., :xo] = blended_x
++
++    sh = tile_h - yo
++    sw = tile_w - xo
++    out_h = (n_rows - 1) * sh + tile_h
++    out_w = (n_cols - 1) * sw + tile_w
++    output = sample.new_empty((*prefix, out_h, out_w))
++    p_len = len(prefix)
++    # Move (R, C) axes next to (H, W) so each quadrant is a single contiguous reshape.
++    if n_rows > 1 and n_cols > 1:
++        tl = work[:-1, :-1, ..., :sh, :sw]
++        perm = (*range(2, 2 + p_len), 0, 2 + p_len, 1, 3 + p_len)
++        output[..., : (n_rows - 1) * sh, : (n_cols - 1) * sw].copy_(
++            tl.permute(perm).reshape(*prefix, (n_rows - 1) * sh, (n_cols - 1) * sw)
++        )
++    if n_rows > 1:
++        right = work[:-1, -1, ..., :sh, :]
++        perm_r = (*range(1, 1 + p_len), 0, 1 + p_len, 2 + p_len)
++        output[..., : (n_rows - 1) * sh, (n_cols - 1) * sw :].copy_(
++            right.permute(perm_r).reshape(*prefix, (n_rows - 1) * sh, tile_w)
++        )
++    if n_cols > 1:
++        bottom = work[-1, :-1, ..., :, :sw]
++        perm_b = (*range(1, 1 + p_len), 1 + p_len, 0, 2 + p_len)
++        output[..., (n_rows - 1) * sh :, : (n_cols - 1) * sw].copy_(
++            bottom.permute(perm_b).reshape(*prefix, tile_h, (n_cols - 1) * sw)
++        )
++    output[..., (n_rows - 1) * sh :, (n_cols - 1) * sw :].copy_(work[-1, -1])
++    return output
++
++
+ def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
+     last_row, last_col = len(rows) - 1, len(rows[0]) - 1
++    first_shape = rows[0][0].shape
++    tile_h, tile_w = first_shape[-2], first_shape[-1]
++    yo = y_overlap[0] if y_overlap else 0
++    xo = x_overlap[0] if x_overlap else 0
++    if (
++        (last_row > 0 or last_col > 0)
++        and all(o == yo for o in y_overlap)
++        and all(o == xo for o in x_overlap)
++        and 0 <= yo <= tile_h // 2
++        and 0 <= xo <= tile_w // 2
++        and all(tile.shape == first_shape for row in rows for tile in row)
++    ):
++        return _assemble_tiles_uniform(rows, yo, xo)
++
+     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
+     width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
+     output = rows[0][0].new_empty((*rows[0][0].shape[:-2], height, width))
+diff --git a/vllm_omni/platforms/npu/models/minimax_h3_image.py b/vllm_omni/platforms/npu/models/minimax_h3_image.py
+new file mode 100644
+index 0000000..091bd0b
+--- /dev/null
++++ b/vllm_omni/platforms/npu/models/minimax_h3_image.py
+@@ -0,0 +1,330 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++"""NPU H3 image VAE graphs with scoped runtime settings and opt-in batching."""
++
++from __future__ import annotations
++
++import os
++from collections.abc import Iterator
++from contextlib import ExitStack, contextmanager
++from types import MethodType
++from typing import TYPE_CHECKING
++
++import torch
++from torch import nn
++from vllm.logger import init_logger
++
++from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
++
++if TYPE_CHECKING:
++    from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
++    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
++
++
++logger = init_logger(__name__)
++
++
++@contextmanager
++def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: bool) -> Iterator[None]:
++    """Restore effective process settings after execution, including failures.
++
++    TorchNPU's internal-format property is write-only. Its native option getter
++    returns an empty value for the default (enabled). JIT's public getter resolves
++    the effective device-dependent default. Avoid redundant JIT writes, which
++    synchronize the device even when the mode is unchanged.
++    """
++    with ExitStack() as restore:
++        if disable_internal_format:
++            import torch_npu
++
++            previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable"
++            if previous:
++                restore.callback(setattr, torch.npu.config, "allow_internal_format", previous)
++                torch.npu.config.allow_internal_format = False
++        if disable_jit_compile and not torch.npu.is_jit_compile_false():
++            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
++            torch.npu.set_compile_mode(jit_compile=False)
++        yield
++
++
++def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
++    """Validate H3 graph admission and install VAE-scoped NPU graph execution.
++
++    Implicit graphs fall back to the native VAE when the runtime is incompatible;
++    explicit graph enablement fails before model or process state is modified.
++    Approximate precision and batching are opt-in. Other pipelines are unchanged.
++    """
++    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
++
++    if not isinstance(model, MiniMaxH3ImagePipeline):
++        return
++    additional = od_config.additional_config or {}
++    deterministic = additional.get("npu_deterministic", False)
++    if type(deterministic) is not bool:
++        raise ValueError("npu_deterministic must be a bool")
++    explicit_graph = additional.get("npu_vae_tile_graph", None)
++    if explicit_graph is not None and type(explicit_graph) is not bool:
++        raise ValueError("npu_vae_tile_graph must be a bool")
++    enabled = True if explicit_graph is None else explicit_graph
++    scoped_runtime = additional.get("npu_vae_graph_scoped_runtime", True)
++    if type(scoped_runtime) is not bool:
++        raise ValueError("npu_vae_graph_scoped_runtime must be a bool")
++    disable_internal_format = additional.get("npu_disable_internal_format", False)
++    if type(disable_internal_format) is not bool:
++        raise ValueError("npu_disable_internal_format must be a bool")
++    disable_jit_compile = additional.get("npu_disable_jit_compile", False)
++    if type(disable_jit_compile) is not bool:
++        raise ValueError("npu_disable_jit_compile must be a bool")
++    # Explicit npu_vae_tile_graph=true allows NPU VAE tile graphs even when
++    # --enforce-eager is passed to keep the DiT eager.
++    enabled = enabled and (explicit_graph is True or not od_config.enforce_eager) and od_config.enable_cuda_graph_decode
++    if enabled:
++        reason = None
++        if os.environ.get("TASK_QUEUE_ENABLE") == "2":
++            reason = "TASK_QUEUE_ENABLE=2; set TASK_QUEUE_ENABLE=1 or 0 before starting the worker"
++        elif os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
++            reason = "ASCEND_LAUNCH_BLOCKING=1; unset it or set it to 0 before starting the worker"
++        elif not NPUExactGraphRunner.is_supported():
++            reason = "missing NPUGraph support"
++        if reason is not None:
++            if explicit_graph is True:
++                raise ValueError(f"npu_vae_tile_graph cannot be enabled: {reason}; or set npu_vae_tile_graph=false")
++            logger.warning("MiniMax H3 image VAE graphs disabled: %s. Using native VAE execution.", reason)
++            enabled = False
++
++    # Finish validation before installing any wrapper or changing runtime state.
++    encoder_precision = additional.get("npu_vae_encoder_precision", "fp32")
++    encoder_batch = additional.get("npu_vae_encoder_batch", 1)
++    stream_count = additional.get("npu_vae_tile_streams", 1)
++    batch_size = additional.get("npu_vae_tile_batch", 1)
++    if enabled:
++        if encoder_precision not in {"fp32", "fp16", "bf16"}:
++            raise ValueError("npu_vae_encoder_precision must be fp32, fp16, or bf16")
++        if type(encoder_batch) is not int or encoder_batch not in (1, 2, 4, 8, 16):
++            raise ValueError("npu_vae_encoder_batch must be 1, 2, 4, 8, or 16")
++        if encoder_batch > 1 and encoder_precision == "fp32":
++            raise ValueError("Batched VAE encoder currently requires reduced precision")
++        if type(stream_count) is not int or not 1 <= stream_count <= 8:
++            raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
++        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32, 64):
++            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, 32, or 64")
++        if batch_size > 1 and stream_count > 1:
++            raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
++
++    whole_forward_runtime = (enabled and not scoped_runtime) or disable_internal_format or disable_jit_compile
++    if deterministic or whole_forward_runtime:
++        original_forward = model.forward
++
++        def runtime_forward(module: nn.Module, request: DiffusionRequestBatch) -> DiffusionOutput:
++            with ExitStack() as restore:
++                if deterministic:
++                    previous = torch.are_deterministic_algorithms_enabled()
++                    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
++                    restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
++                    torch.use_deterministic_algorithms(True)
++                with _npu_runtime_settings(
++                    disable_internal_format=(enabled and not scoped_runtime) or disable_internal_format,
++                    disable_jit_compile=(enabled and not scoped_runtime) or disable_jit_compile,
++                ):
++                    return original_forward(request)
++
++        model.forward = MethodType(runtime_forward, model)
++    if not enabled:
++        return
++    vae = model.vae
++    if getattr(vae, "_h3_npu_tile_graph_installed", False):
++        return
++    if encoder_precision != "fp32":
++        encoder_dtype = torch.float16 if encoder_precision == "fp16" else torch.bfloat16
++        encoder_runner = None
++        encoder_signature = None
++        original_encode = vae._encode_moments
++
++        def encode_moments(module, pixels):
++            nonlocal encoder_runner, encoder_signature
++            if pixels.device.type != "npu":
++                return original_encode(pixels)
++            signature = tuple(
++                (value.data_ptr(), value.dtype, value.device)
++                for component in (module.encoder, module.quant_conv)
++                for value in (*component.parameters(), *component.buffers())
++            )
++            if signature != encoder_signature:
++                encoder_runner = NPUExactGraphRunner(max_graphs=8, component_name="MiniMax H3 image VAE encoder")
++                encoder_signature = signature
++            assert encoder_runner is not None
++            with torch.autocast(device_type="npu", dtype=encoder_dtype, cache_enabled=False):
++                return encoder_runner.run("encode", (pixels,), (), lambda value: (original_encode(value),))[0]
++
++        def map_encode_tiles(tiles):
++            if not tiles:
++                return []
++            if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
++                return [encode_moments(vae, tile) for tile in tiles]
++            outputs = []
++            for start in range(0, len(tiles), encoder_batch):
++                packed = torch.cat(tiles[start : start + encoder_batch], dim=0)
++                outputs.extend(encode_moments(vae, packed).split(1, dim=0))
++            return outputs
++
++        if encoder_batch > 1:
++            setattr(encode_moments, "map", map_encode_tiles)
++        vae._encode_moments = MethodType(encode_moments, vae)
++
++        if scoped_runtime:
++            original_encode_image = vae.encode_image_latent
++
++            def scoped_encode_image_latent(module, *args, **kwargs):
++                with _npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
++                    return original_encode_image(*args, **kwargs)
++
++            vae.encode_image_latent = MethodType(scoped_encode_image_latent, vae)
++
++    original_tile = vae._decode_tile
++    original_prepare = vae.prepare_decoder_weights
++    runner = None
++    streams_runner = None
++    weight_signature = None
++
++    def prepare(module, dtype=torch.bfloat16):
++        nonlocal runner, streams_runner, weight_signature
++        original_prepare(dtype)
++        # Casting or moving weights invalidates the addresses captured by a graph.
++        signature = tuple(
++            (value.data_ptr(), value.dtype, value.device)
++            for component in (module.post_quant_conv, module.decoder)
++            for value in (*component.parameters(), *component.buffers())
++        )
++        if signature != weight_signature:
++            runner = None
++            streams_runner = None
++            weight_signature = signature
++
++    def decode_tile(module, z):
++        nonlocal runner
++        if z.device.type != "npu":
++            return original_tile(z)
++        if runner is None:
++            runner = NPUExactGraphRunner(
++                max_graphs=4,
++                component_name="MiniMax H3 image VAE tile",
++                disable_config_hint="set npu_vae_tile_graph=false",
++            )
++        return runner.run("decode", (z,), (), lambda value: (original_tile(value),))[0]
++
++    def map_tiles(tiles):
++        nonlocal streams_runner, runner
++        if not tiles:
++            return []
++        if tiles[0].device.type != "npu":
++            return [original_tile(tile) for tile in tiles]
++        if batch_size > 1:
++            if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
++                return [original_tile(tile) for tile in tiles]
++            if runner is None:
++                runner = NPUExactGraphRunner(
++                    max_graphs=8,
++                    component_name="MiniMax H3 batched VAE tiles",
++                    disable_config_hint="set npu_vae_tile_batch=1",
++                )
++            outputs = []
++            for start in range(0, len(tiles), batch_size):
++                packed = torch.cat(tiles[start : start + batch_size], dim=0)
++                decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
++                outputs.extend(decoded.split(1, dim=0))
++            return outputs
++        if streams_runner is None:
++            streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
++            streams_runner.replicas = stream_count
++        return streams_runner.map(tiles)
++
++    if stream_count > 1 or batch_size > 1:
++        setattr(decode_tile, "map", map_tiles)
++    vae.prepare_decoder_weights = MethodType(prepare, vae)
++    vae._decode_tile = MethodType(decode_tile, vae)
++    if scoped_runtime:
++        original_decode_latent = vae.decode_latent
++
++        def scoped_decode_latent(module, *args, **kwargs):
++            with _npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
++                return original_decode_latent(*args, **kwargs)
++
++        vae.decode_latent = MethodType(scoped_decode_latent, vae)
++    vae._h3_npu_tile_graph_installed = True
++    logger.info(
++        "MiniMax H3 image VAE NPU graphs installed (batch=%d, streams=%d, scoped_runtime=%s, deterministic=%s)",
++        batch_size,
++        stream_count,
++        scoped_runtime,
++        deterministic,
++    )
++
++
++class _NPUTileGraphs:
++    """NPU graphs of ``fn`` per tile input shape, replayed on parallel streams."""
++
++    max_shapes = 4
++    replicas = 4
++
++    def __init__(self, fn, *, autocast_dtype: torch.dtype) -> None:
++        self.failed = False
++        self.fn = fn
++        self.autocast_dtype = autocast_dtype
++        self.entries: dict[tuple, list[tuple[torch.npu.NPUGraph, torch.Tensor, torch.Tensor, torch.npu.Stream]]] = {}
++
++    def _capture(self, z: torch.Tensor):
++        static_in = z.clone()
++        stream = torch.npu.Stream(device=z.device)
++        stream.wait_stream(torch.npu.current_stream(z.device))
++        with torch.npu.stream(stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
++            for _ in range(2):
++                self.fn(static_in)
++        torch.npu.current_stream(z.device).wait_stream(stream)
++        graph = torch.npu.NPUGraph()
++        with torch.npu.graph(graph, stream=stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
++            static_out = self.fn(static_in)
++        return graph, static_in, static_out, stream
++
++    def _replicas(self, z: torch.Tensor, count: int):
++        key = (tuple(z.shape), z.dtype, z.device)
++        entries = self.entries.get(key)
++        if entries is None:
++            if len(self.entries) >= self.max_shapes:
++                return None
++            entries = self.entries[key] = []
++        while len(entries) < count:
++            try:
++                entries.append(self._capture(z))
++            except Exception:
++                self.failed = True
++                raise
++        return entries
++
++    def __call__(self, z: torch.Tensor) -> torch.Tensor:
++        return self.map([z])[0]
++
++    def map(self, tiles: list[torch.Tensor]) -> list[torch.Tensor]:
++        if self.failed:
++            raise RuntimeError("NPU tile capture failed; restart the stage process")
++        if not tiles:
++            return []
++        if any(tile.shape != tiles[0].shape for tile in tiles):
++            return [self.map([tile])[0] for tile in tiles]
++        entries = self._replicas(tiles[0], min(self.replicas, len(tiles)))
++        if entries is None:
++            return [self.fn(tile) for tile in tiles]
++        current = torch.npu.current_stream(tiles[0].device)
++        for *_, stream in entries:
++            stream.wait_stream(current)
++        outputs = []
++        for index, tile in enumerate(tiles):
++            graph, static_in, static_out, stream = entries[index % len(entries)]
++            with torch.npu.stream(stream):
++                static_in.copy_(tile)
++                graph.replay()
++                output = static_out.clone()
++            output.record_stream(current)
++            outputs.append(output)
++        for *_, stream in entries:
++            current.wait_stream(stream)
++        return outputs
+diff --git a/vllm_omni/platforms/npu/platform.py b/vllm_omni/platforms/npu/platform.py
+index d4da7f6..9a1938d 100644
+--- a/vllm_omni/platforms/npu/platform.py
++++ b/vllm_omni/platforms/npu/platform.py
+@@ -251,6 +251,12 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
+         kwargs["attn_state"] = AscendAttentionState.ChunkedPrefill
+         return build_attn_metadata(**kwargs)
+ 
++    @classmethod
++    def apply_diffusion_model_patches(cls, model, od_config) -> None:
++        from vllm_omni.platforms.npu.models.minimax_h3_image import apply_minimax_h3_image_graphs
++
++        apply_minimax_h3_image_graphs(model, od_config)
++
+     @classmethod
+     def init_diffusion_model_runner_runtime(cls, vllm_config: Any, od_config: Any, device: torch.device) -> None:
+         from vllm_ascend.ascend_forward_context import set_mc2_mask, set_mc2_tokens_capacity

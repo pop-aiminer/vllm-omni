@@ -1,0 +1,336 @@
+diff --git a/vllm_omni/diffusion/attention/layer.py b/vllm_omni/diffusion/attention/layer.py
+index 5ac1744..5b64918 100644
+--- a/vllm_omni/diffusion/attention/layer.py
++++ b/vllm_omni/diffusion/attention/layer.py
+@@ -10,6 +10,7 @@
+ import functools
+ import itertools
+ import json
++import os
+ import weakref
+ from collections.abc import Callable, Mapping
+ from dataclasses import MISSING, dataclass, fields, replace
+@@ -1130,6 +1131,13 @@ class Attention(nn.Module):
+             if strategy_name == "ulysses" and get_ulysses_mode(default="strict") != "strict":
+                 raise NotImplementedError("paged Scheduler KV currently supports only strict Ulysses")
+ 
++        # Optional Ascend NPU head-chunked strict-Ulysses HCCL overlap (PR #11302).
++        npu_overlap_chunks = self._npu_ulysses_overlap_chunks(
++            strategy, query, key, value, attn_metadata, use_paged_attention
++        )
++        if npu_overlap_chunks > 0:
++            return self._run_npu_ulysses_overlap(strategy, query, key, value, attn_metadata, chunks=npu_overlap_chunks)
++
+         # 1. Prepare inputs (Communication / Resharding)
+         # For Ulysses: AllToAll Q/K/V; Slicing joint_q/k/v
+         # For Ring: Concat joint_q
+@@ -1223,6 +1231,122 @@ class Attention(nn.Module):
+ 
+         return out
+ 
++    def _npu_ulysses_overlap_chunks(
++        self, strategy, query, key, value, attn_metadata, use_paged_attention: bool
++    ) -> int:
++        raw = os.environ.get("VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS", "0").strip()
++        try:
++            chunks = int(raw)
++        except ValueError:
++            return 0
++        if chunks <= 1 or query.device.type != "npu" or strategy.name != "ulysses":
++            return 0
++        if use_paged_attention or self.use_ring or getattr(self, "_explicit_cross_contract", False):
++            return 0
++        if getattr(self, "_has_custom_attention", False):
++            return 0
++        if getattr(strategy, "_scatter_idx", None) != 2 or getattr(strategy, "_gather_idx", None) != 1:
++            return 0
++        sp_group = getattr(strategy, "_sp_group", None)
++        if sp_group is None or sp_group.ring_world_size != 1 or sp_group.ulysses_world_size <= 1:
++            return 0
++        if get_ulysses_mode(default="strict") != "strict":
++            return 0
++        if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
++            return 0
++        if query.shape[2] % (sp_group.ulysses_world_size * chunks):
++            return 0
++        # Only split when each chunk's per-peer slice is >= 3 MiB to amortize HCCL fixed cost.
++        per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
++        if per_peer * query.element_size() < (3 << 20):
++            return 0
++        capture_fn = getattr(torch.npu, "is_current_stream_capturing", None)
++        if capture_fn is not None and bool(capture_fn()):
++            return 0
++        if any(x.dtype != query.dtype or x.stride(-1) != 1 or x.stride(-2) != x.shape[-1] for x in (query, key, value)):
++            return 0
++        if attn_metadata is not None and (
++            attn_metadata.attn_mask is not None
++            or attn_metadata.joint_query is not None
++            or attn_metadata.joint_key is not None
++            or attn_metadata.joint_value is not None
++            or (attn_metadata.extra and "minimax_h3_reference_kv_post_parallel" in attn_metadata.extra)
++        ):
++            return 0
++        return chunks
++
++    @torch.compiler.disable
++    def _run_npu_ulysses_overlap(
++        self, strategy, query, key, value, attn_metadata, *, chunks: int
++    ) -> torch.Tensor:
++        import torch.distributed as dist
++
++        from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import (
++            VERDICTS,
++            run_ulysses_overlap_npu,
++        )
++
++        attn_metadata = self._with_kv_cache_dtype(attn_metadata)
++        sp_group = strategy._sp_group
++        pg = sp_group.ulysses_group
++        attn_fn = lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata)
++        if os.environ.get("VLLM_OMNI_NPU_ULYSSES_OVERLAP_SKIP_VERIFY", "0").strip() in ("1", "true", "True"):
++            logger.info_once(
++                "NPU Ulysses chunked HCCL overlap active with %d chunks for %s (verify skipped)",
++                chunks,
++                tuple(query.shape),
++            )
++            return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks)
++        raw_atol = os.environ.get("VLLM_OMNI_NPU_ULYSSES_OVERLAP_ATOL", "0").strip()
++        try:
++            atol = max(0.0, float(raw_atol))
++        except ValueError:
++            atol = 0.0
++        verdict_key = (
++            query.device,
++            type(self.attention).__name__,
++            tuple(query.shape),
++            query.dtype,
++            chunks,
++            sp_group.ulysses_world_size,
++            atol,
++        )
++        verdict = VERDICTS.get(verdict_key)
++        if verdict is True:
++            return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks)
++        if verdict is False:
++            q, k, v, meta, ctx = strategy.pre_attention(query, key, value, attn_metadata)
++            return strategy.post_attention(self._run_local_attention(q, k, v, meta), ctx)
++
++        # First call for this (kernel, shape): verify exactness (or <= ATOL) across all ranks.
++        q_ref, k_ref, v_ref, meta_ref, ctx_ref = strategy.pre_attention(query, key, value, attn_metadata)
++        reference = strategy.post_attention(self._run_local_attention(q_ref, k_ref, v_ref, meta_ref), ctx_ref)
++        candidate = run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks)
++        diff = (candidate.float() - reference.float()).abs()
++        max_diff = float(diff.max().item()) if diff.numel() else 0.0
++        local_ok = torch.equal(candidate, reference) if atol == 0.0 else (max_diff <= atol)
++        flag = torch.tensor([int(local_ok)], device=query.device, dtype=torch.int32)
++        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=pg)
++        ok = bool(flag.item())
++        VERDICTS[verdict_key] = ok
++        if ok:
++            logger.info_once(
++                "NPU Ulysses chunked HCCL overlap active with %d chunks for %s (max_diff=%.6f, atol=%.6f)",
++                chunks,
++                tuple(query.shape),
++                max_diff,
++                atol,
++            )
++        else:
++            logger.info_once(
++                "NPU Ulysses chunked HCCL overlap skipped for %s with %d chunks (max_diff=%.6f > atol=%.6f)",
++                tuple(query.shape),
++                chunks,
++                max_diff,
++                atol,
++            )
++        return reference
++
+     def _validate_cross_inputs(
+         self,
+         query: torch.Tensor,
+diff --git a/vllm_omni/diffusion/attention/parallel/ulysses_overlap_npu.py b/vllm_omni/diffusion/attention/parallel/ulysses_overlap_npu.py
+new file mode 100644
+index 0000000..37d477e
+--- /dev/null
++++ b/vllm_omni/diffusion/attention/parallel/ulysses_overlap_npu.py
+@@ -0,0 +1,181 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++"""Head-chunked strict Ulysses with HCCL communication/compute overlap on Ascend NPU.
++
++Backported from vLLM-Omni PR #11302 (ef247e1). Opt-in via environment variable
++``VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS=<2|4>``.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Callable
++
++import torch
++import torch.distributed as dist
++
++# Per-(device, impl_cls, shape, dtype, chunks) runtime exactness cache.
++VERDICTS: dict[tuple, bool] = {}
++
++
++class NPUOverlapUlysses:
++    """One runner per (group, device); ``run`` once per attention layer from one compute stream."""
++
++    def __init__(self, group: dist.ProcessGroup, *, device: torch.device) -> None:
++        self.group = group
++        self.n = dist.get_world_size(group)
++        self.rank = dist.get_rank(group)
++        self.device = torch.device(device)
++        self.stream = torch.npu.Stream(device=self.device)
++        self.ev_fwd_in: list[torch.npu.Event] = []
++        self.ev_attn: list[torch.npu.Event] = []
++        self.layout: tuple | None = None
++        self.fwd_in: list[torch.Tensor] = []
++        self.fwd_out: list[torch.Tensor] = []
++        self.rev_in: list[torch.Tensor] = []
++        self.rev_staging: list[torch.Tensor] = []
++        self.output: torch.Tensor | None = None
++
++    def _configure(self, seq_local: int, heads: int, head_dim: int, chunks: int, dtype: torch.dtype) -> None:
++        layout = (seq_local, heads, head_dim, chunks, dtype)
++        if layout == self.layout:
++            return
++        n = self.n
++        if heads % (n * chunks):
++            raise ValueError(f"heads {heads} not divisible by world size {n} x chunks {chunks}")
++        torch.npu.synchronize(self.device)
++        self.s, self.h, self.d, self.k = seq_local, heads, head_dim, chunks
++        self.hpr, self.hc = heads // n, heads // (n * chunks)
++        self.dtype = dtype
++        self.fwd_in = [
++            torch.empty((3, n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device)
++            for _ in range(chunks)
++        ]
++        self.fwd_out = [
++            torch.empty((3, n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device)
++            for _ in range(chunks)
++        ]
++        self.rev_in = [
++            torch.empty((n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device)
++            for _ in range(chunks)
++        ]
++        self.rev_staging = [
++            torch.empty((n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device)
++            for _ in range(chunks)
++        ]
++        self.output = torch.empty((1, seq_local, heads, head_dim), dtype=dtype, device=self.device)
++        while len(self.ev_fwd_in) < chunks:
++            self.ev_fwd_in.append(torch.npu.Event())
++        while len(self.ev_attn) < chunks:
++            self.ev_attn.append(torch.npu.Event())
++        self.layout = layout
++
++    @torch.compiler.disable
++    def run(
++        self,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
++    ) -> torch.Tensor:
++        """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output.
++
++        All dynamic input/output tensors (query, key, value, attn out) are
++        copied into pre-allocated static staging buffers on ``compute`` before
++        ``side`` runs HCCL all_to_all_single. This completely avoids
++        ``record_stream(side)`` on 354 MiB/layer fused QKV storages (~21 GiB
++        zombie HBM under TASK_QUEUE_ENABLE=2 + expandable_segments:True),
++        keeping total overlap HBM overhead fixed at ~1.07 GiB across all 50
++        layers.
++        """
++        s, h, d, k = self.s, self.h, self.d, self.k
++        n, hpr, hc = self.n, self.hpr, self.hc
++        expected = (1, s, h, d)
++        for x in (query, key, value):
++            if tuple(x.shape) != expected or x.dtype != self.dtype or x.stride(-1) != 1 or x.stride(-2) != d:
++                raise ValueError(
++                    f"expected {expected} {self.dtype} with dense heads, got {tuple(x.shape)} {x.stride()}"
++                )
++
++        compute = torch.npu.current_stream(self.device)
++        side = self.stream
++
++        src = (query, key, value)
++        fwd_works: list[list] = []
++        for c in range(k):
++            # Pack chunk c into static fwd_in[c] on compute stream so side never
++            # touches caller's fused QKV storage (zero record_stream pinning).
++            for t in range(3):
++                self.fwd_in[c][t].copy_(
++                    src[t].view(1, s, n, hpr, d)[:, :, :, c * hc : (c + 1) * hc, :].permute(2, 1, 0, 3, 4)
++                )
++            self.ev_fwd_in[c].record(compute)
++            side.wait_event(self.ev_fwd_in[c])
++            works = []
++            with torch.npu.stream(side):
++                for t in range(3):
++                    works.append(
++                        dist.all_to_all_single(self.fwd_out[c][t], self.fwd_in[c][t], group=self.group, async_op=True)
++                    )
++            fwd_works.append(works)
++
++        rev_works: list = []
++        assert self.output is not None
++        head_blocks = self.output.view(1, s, n, hpr, d)
++        for c in range(k):
++            for work in fwd_works[c]:
++                work.wait()
++            out = attn_fn(
++                self.fwd_out[c][0].view(1, n * s, hc, d),
++                self.fwd_out[c][1].view(1, n * s, hc, d),
++                self.fwd_out[c][2].view(1, n * s, hc, d),
++            )
++            if out.stride(-1) != 1 or out.stride(-2) != d or out.stride(1) != hc * d:
++                out = out.contiguous()
++            # Copy into static rev_in[c] on compute so side never pins `out`.
++            self.rev_in[c].copy_(out.view(n, s, 1, hc, d))
++            self.ev_attn[c].record(compute)
++            side.wait_event(self.ev_attn[c])
++            with torch.npu.stream(side):
++                rev_works.append(
++                    dist.all_to_all_single(
++                        self.rev_staging[c], self.rev_in[c], group=self.group, async_op=True
++                    )
++                )
++
++        for c in range(k):
++            rev_works[c].wait()
++            head_blocks[0, :, :, c * hc : (c + 1) * hc, :].copy_(
++                self.rev_staging[c].view(n, s, hc, d).permute(1, 0, 2, 3)
++            )
++        return self.output
++
++
++_RUNNERS: dict[tuple, NPUOverlapUlysses] = {}
++
++
++def run_ulysses_overlap_npu(
++    pg: dist.ProcessGroup,
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++    attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
++    *,
++    chunks: int,
++) -> torch.Tensor:
++    _, s, h, d = query.shape
++    cache_key = (pg.group_name, query.device)
++    runner = _RUNNERS.get(cache_key)
++    if runner is None:
++        runner = _RUNNERS[cache_key] = NPUOverlapUlysses(pg, device=query.device)
++    runner._configure(s, h, d, chunks, query.dtype)
++    return runner.run(query, key, value, attn_fn)
++
++
++def clear_ulysses_overlap_npu_runners() -> None:
++    """Release the runners' staging buffers during worker shutdown."""
++    VERDICTS.clear()
++    if not _RUNNERS:
++        return
++    for device in {runner.device for runner in _RUNNERS.values()}:
++        torch.npu.synchronize(device)
++    _RUNNERS.clear()

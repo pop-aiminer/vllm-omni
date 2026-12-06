@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# Auto-scaling launcher for optimized MiniMax-H3-Image on Huawei Ascend A3 (1/2/4/8 dies).
+#
+# Modes (env MODE or --mode):
+#   turbo    (default): Round 2 Competition Champion (R2-Exp3, 16-patch stack):
+#                       Online INT8 DiT (INT8_NZ nk_t) + AdaBSA 2D (stride=8, multi-block
+#                       text pinning, MASK_REUSE="1,3", dense Step-0 + 0.85/0.86 schedule)
+#                       + Step-5-fresh L0..20 ATTN_CACHE="2:0-14,4:0-21" (exact BF16)
+#                       + AscendLaserAttention + Maskless Modulation (kernels/08)
+#                       + Zero-Precopy Reverse All-to-All (kernels/09)
+#                       + Fused Eager VAE (NPU_FA B=32) + DiT block-boundary fusion
+#                       + RoPE inplace + AdaLN CPU offload + zero-copy IPC/parallel-b64 JSON
+#                       + TASK_QUEUE_ENABLE=2 + HCCL_OP_EXPANSION_MODE=AIV
+#   fast              : Optional sub-8s speed preset (R2-Exp8, 7.884s / 3.14x, 99.69% CLIP):
+#                       Same 16-patch stack + Step-5-fresh checkerboard ATTN_CACHE
+#                       ("2:0-18,3:18-29+48-50,4:0-18") + Step-3 FFN_CACHE ("3:0-8+11+13+49")
+#                       + 0.0,0.87,0.87,0.88,0.88,0.88 schedule
+#   lossless          : 100% lossless BF16 DiT (BF16_NZ) + AscendLaserAttention (dense)
+#                       + Maskless Modulation + Zero-Precopy Reverse A2A + Fused Eager VAE
+#                       + DiT block-boundary fusion + AdaLN CPU offload + zero-copy IPC/JSON
+#
+# Key environment overrides:
+#   MODEL_PATH        Path to MiniMax-H3-Image weights (or pass as $1 / --model)
+#   SERVED_MODEL_NAME OpenAI served model name (default: MiniMaxAI/MiniMax-H3-Image)
+#   HOST / PORT       Bind host/port (default: 0.0.0.0 / 18089; or pass --port)
+#   NUM_NPUS          Override detected Ascend die count (1, 2, 4, or 8)
+#   MODE              turbo (default) | fast | lossless
+#   ADABSA_SPARSITY   Fallback AdaBSA 2D sparsity (default: 0.85 turbo / 0.87 fast)
+#   ADABSA_STRIDE     AdaBSA 2D block-estimate stride (MUST stay 8; stride=16 hits MindIE-SD OOB)
+#   ADABSA_END_STEP   AdaBSA 2D final dense step count (default: 0)
+#   TEXT_ENC_INT8     1 to also quantize text_encoder to INT8 (default: 0)
+#   OVERLAP_CHUNKS    NPU Ulysses HCCL overlap chunks (default: 0 on 2-die A3)
+#   DP_SIZE           Data-parallel replicas on 4/8 dies (default: 1)
+#   DRY_RUN           1 to print resolved env + vllm serve command without launching
+
+# --- 1. Source Ascend CANN / ATB environment BEFORE enabling strict `set -u` ---
+# Ascend set_env.sh scripts reference unset shell variables and must be sourced first.
+export PATH="/usr/local/python3.12.16/bin:${PATH}"
+if [[ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
+  # shellcheck disable=SC1091
+  source /usr/local/Ascend/ascend-toolkit/set_env.sh
+fi
+if [[ -f /usr/local/Ascend/cann-9.2.1/share/info/ascendnpu-ir/bin/set_env.sh ]]; then
+  # shellcheck disable=SC1091
+  source /usr/local/Ascend/cann-9.2.1/share/info/ascendnpu-ir/bin/set_env.sh
+fi
+if [[ -f /usr/local/Ascend/nnal/atb/set_env.sh ]]; then
+  # shellcheck disable=SC1091
+  source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+fi
+for _lib in \
+  /usr/local/Ascend/driver/lib64 \
+  /usr/local/Ascend/driver/lib64/common \
+  /usr/local/Ascend/driver/lib64/driver \
+  /usr/local/python3.12.16/lib \
+  /usr/local/lib; do
+  if [[ -d "${_lib}" && ":${LD_LIBRARY_PATH:-}:" != *":${_lib}:"* ]]; then
+    export LD_LIBRARY_PATH="${_lib}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  fi
+done
+
+set -euo pipefail
+
+# --- 2. Resolve model path & runtime defaults ---
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --port)
+      PORT="${2:?--port requires a value}"
+      shift 2
+      ;;
+    --mode)
+      MODE="${2:?--mode requires a value}"
+      shift 2
+      ;;
+    --model|--model-path)
+      MODEL_PATH="${2:?--model requires a value}"
+      shift 2
+      ;;
+    *)
+      if [[ -z "${MODEL_PATH:-}" ]]; then
+        MODEL_PATH="$1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+MODEL_PATH="${MODEL_PATH:-${MODEL:-}}"
+if [[ -z "${MODEL_PATH}" ]]; then
+  for cand in \
+    /home/model_weights/MiniMax-H3-Image \
+    /workspace/MiniMax-H3-Image \
+    /models/MiniMax-H3-Image \
+    /workspace/shared_assets/models/MiniMax/MiniMax-H3-Image \
+    /data/MiniMax-H3-Image; do
+    if [[ -d "${cand}" ]]; then
+      MODEL_PATH="${cand}"
+      break
+    fi
+  done
+fi
+MODEL_PATH="${MODEL_PATH:-/home/model_weights/MiniMax-H3-Image}"
+
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-MiniMaxAI/MiniMax-H3-Image}"
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-18089}"
+MODE="${MODE:-turbo}"
+DRY_RUN="${DRY_RUN:-0}"
+
+# --- 3. Auto-detect Ascend NPU die count (supports 1 / 2 / 4 / 8 A3 dies) ---
+detect_npus() {
+  if [[ -n "${NUM_NPUS:-}" ]]; then
+    echo "${NUM_NPUS}"
+    return
+  fi
+  if [[ -n "${ASCEND_RT_VISIBLE_DEVICES:-}" ]]; then
+    echo "${ASCEND_RT_VISIBLE_DEVICES}" | tr ',' '\n' | grep -c '[^[:space:]]'
+    return
+  fi
+  if command -v npu-smi >/dev/null 2>&1; then
+    local dies
+    dies="$(npu-smi info -m 2>/dev/null | awk '$5 ~ /^Ascend/ && $3 ~ /^[0-9]+$/ {c++} END {print c+0}' || true)"
+    if [[ -n "${dies}" && "${dies}" -gt 0 ]] 2>/dev/null; then
+      echo "${dies}"
+      return
+    fi
+  fi
+  echo "2"
+}
+
+NPUS="$(detect_npus)"
+DP_SIZE="${DP_SIZE:-1}"
+
+# --- 4. MindIE-SD custom AscendC OPP & CANN 9.2.1 turbo environment ---
+MINDIESD_OPP_DEFAULT="/usr/local/python3.12.16/lib/python3.12/site-packages/mindiesd/ops/vendors"
+MINDIESD_OPP="${MINDIESD_OPP:-${MINDIESD_OPP_DEFAULT}}"
+if [[ -d "${MINDIESD_OPP}" ]]; then
+  OPP_PARTS=()
+  for sub in customize_transformer aie_ascendc customize; do
+    if [[ -d "${MINDIESD_OPP}/${sub}" ]]; then
+      OPP_PARTS+=("${MINDIESD_OPP}/${sub}")
+    fi
+  done
+  if [[ ${#OPP_PARTS[@]} -gt 0 ]]; then
+    JOINED_OPP="$(IFS=:; echo "${OPP_PARTS[*]}")"
+    export ASCEND_CUSTOM_OPP_PATH="${JOINED_OPP}${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}}"
+  fi
+fi
+
+export PYTHONDONTWRITEBYTECODE=1
+export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
+export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
+export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-3600}"
+export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-600}"
+
+# Critical: keep ASCEND_LAUNCH_BLOCKING and CPU_AFFINITY_CONF UNSET!
+# CPU_AFFINITY_CONF=1 restricts APIServer's 16-thread PNG + 16-thread pybase64
+# thread pools to a subset of ARM cores (+150-200ms regression per 4096x4096 image).
+unset ASCEND_LAUNCH_BLOCKING
+unset CPU_AFFINITY_CONF
+
+export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-2}"
+export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
+export ACLNN_CACHE_LIMIT="${ACLNN_CACHE_LIMIT:-10000}"
+export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-256}"
+
+# Shared 100% lossless kernel & VAE optimizations across turbo / fast / lossless modes
+export MINDIE_SD_FA_TYPE="${MINDIE_SD_FA_TYPE:-ascend_laser_attention}"
+export VLLM_OMNI_H3_BLOCK_BOUNDARY_FUSE="${VLLM_OMNI_H3_BLOCK_BOUNDARY_FUSE:-1}"
+export VLLM_OMNI_NPU_MOD_MASKLESS="${VLLM_OMNI_NPU_MOD_MASKLESS:-1}"
+export VLLM_OMNI_NPU_MOD_MULTIROW="${VLLM_OMNI_NPU_MOD_MULTIROW:-8}"
+export VLLM_OMNI_NPU_ROPE_INPLACE="${VLLM_OMNI_NPU_ROPE_INPLACE:-1}"
+export VLLM_OMNI_NPU_TRITON_QK_ROPE="${VLLM_OMNI_NPU_TRITON_QK_ROPE:-0}"
+export VLLM_OMNI_VAE_NPU_FUSED="${VLLM_OMNI_VAE_NPU_FUSED:-1}"
+export VLLM_OMNI_VAE_NPU_FA="${VLLM_OMNI_VAE_NPU_FA:-1}"
+export VLLM_OMNI_VAE_TILE_BATCH="${VLLM_OMNI_VAE_TILE_BATCH:-32}"
+
+# --- 5. Topology & mode selection (auto-scales cleanly for 1 / 2 / 4 / 8 A3 dies) ---
+EXTRA_FLAGS=()
+ADDITIONAL_CFG='{"npu_vae_tile_graph":false,"npu_deterministic":false,"minimax_h3_reuse_refined_text":true}'
+
+if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
+  # Lock stride=8: MindIE-SD sparse_block_estimate.h hardcodes 16=sparseSize/8.
+  # Lock ADABSA_2D=1: disabling 2D spatial locality degrades 4K sharpness by 37-47%.
+  ADABSA_STRIDE="${ADABSA_STRIDE:-8}"
+  ADABSA_START_STEP="${ADABSA_START_STEP:-1}"
+  ADABSA_END_STEP="${ADABSA_END_STEP:-0}"
+  TEXT_ENC_INT8="${TEXT_ENC_INT8:-0}"
+  OVERLAP_CHUNKS="${OVERLAP_CHUNKS:-0}"
+
+  export VLLM_OMNI_RF_KERNEL="${VLLM_OMNI_RF_KERNEL:-ada_bsa}"
+  export VLLM_OMNI_ADABSA_2D="${VLLM_OMNI_ADABSA_2D:-1}"
+  export VLLM_OMNI_ADABSA_STRIDE="${ADABSA_STRIDE}"
+  export VLLM_OMNI_ADABSA_PIN_TEXT="${VLLM_OMNI_ADABSA_PIN_TEXT:-1}"
+  export VLLM_OMNI_ADABSA_PIN_TEXT_ROWS="${VLLM_OMNI_ADABSA_PIN_TEXT_ROWS:-1}"
+  export VLLM_OMNI_ADABSA_MASK_REUSE="${VLLM_OMNI_ADABSA_MASK_REUSE:-1,3}"
+  export VLLM_OMNI_H3_CACHE_QUANT="${VLLM_OMNI_H3_CACHE_QUANT:-none}"
+  export VLLM_OMNI_NPU_INT8_NZ="${VLLM_OMNI_NPU_INT8_NZ:-1}"
+  export VLLM_OMNI_NPU_INT8_NZ_LAYOUT="${VLLM_OMNI_NPU_INT8_NZ_LAYOUT:-nk_t}"
+  export VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS="${OVERLAP_CHUNKS}"
+
+  if [[ "${MODE}" == "turbo" ]]; then
+    # Locked Round 2 Competition Champion (R2-Exp3):
+    # Step-5-fresh L0..20 ATTN_CACHE only (all 300 MLPs, 300 AdaLN gates, L21..49, Steps 0/1/3/5 fresh)
+    ADABSA_SPARSITY="${ADABSA_SPARSITY:-0.85}"
+    export VLLM_OMNI_ADABSA_STEP_SPARSITIES="${VLLM_OMNI_ADABSA_STEP_SPARSITIES:-0.0,0.85,0.85,0.86,0.86,0.86}"
+    export VLLM_OMNI_H3_ATTN_CACHE="${VLLM_OMNI_H3_ATTN_CACHE:-2:0-14,4:0-21}"
+  else
+    # Optional sub-8s speed preset (R2-Exp8): 7.884s (3.14x), 99.69% bilingual CLIP
+    ADABSA_SPARSITY="${ADABSA_SPARSITY:-0.87}"
+    export VLLM_OMNI_ADABSA_STEP_SPARSITIES="${VLLM_OMNI_ADABSA_STEP_SPARSITIES:-0.0,0.87,0.87,0.88,0.88,0.88}"
+    export VLLM_OMNI_H3_ATTN_CACHE="${VLLM_OMNI_H3_ATTN_CACHE:-2:0-18,3:18-29+48-50,4:0-18}"
+    export VLLM_OMNI_H3_FFN_CACHE="${VLLM_OMNI_H3_FFN_CACHE:-3:0-8+11+13+49}"
+  fi
+
+  if [[ "${OVERLAP_CHUNKS}" -gt 0 ]]; then
+    export VLLM_OMNI_NPU_ULYSSES_OVERLAP_SKIP_VERIFY="${VLLM_OMNI_NPU_ULYSSES_OVERLAP_SKIP_VERIFY:-1}"
+    export MULTI_STREAM_MEMORY_REUSE="${MULTI_STREAM_MEMORY_REUSE:-1}"
+  fi
+
+  if [[ "${TEXT_ENC_INT8}" == "1" ]]; then
+    QUANT_CFG='{"transformer":{"method":"int8"},"text_encoder":{"method":"int8"}}'
+  else
+    QUANT_CFG='{"transformer":{"method":"int8"}}'
+  fi
+  ATTN_CFG="{\"default\":{\"backend\":\"RAINFUSION_ATTN\",\"block_sparse\":{\"start_step\":${ADABSA_START_STEP},\"end_step\":${ADABSA_END_STEP},\"sparsity\":${ADABSA_SPARSITY}}}}"
+
+  EXTRA_FLAGS+=(
+    --diffusion-quantization-config "${QUANT_CFG}"
+    --diffusion-attention-config "${ATTN_CFG}"
+  )
+
+  # Parallel layout per die count (MiniMax-H3 DiT has 56 heads, Qwen3-VL has 8 KV heads)
+  if (( NPUS >= 8 )); then
+    if (( DP_SIZE == 2 )); then
+      TP_SIZE=1; USP_SIZE=4; TE_TP_SIZE=4
+      EXTRA_FLAGS+=(--data-parallel-size 2)
+    else
+      TP_SIZE=1; USP_SIZE=8; TE_TP_SIZE=8
+    fi
+  elif (( NPUS >= 4 )); then
+    if (( DP_SIZE == 2 )); then
+      TP_SIZE=1; USP_SIZE=2; TE_TP_SIZE=2
+      EXTRA_FLAGS+=(--data-parallel-size 2)
+    else
+      TP_SIZE=1; USP_SIZE=4; TE_TP_SIZE=4
+    fi
+  elif (( NPUS >= 2 )); then
+    TP_SIZE=1; USP_SIZE=2; TE_TP_SIZE=2
+  else
+    TP_SIZE=1; USP_SIZE=1; TE_TP_SIZE=1
+    EXTRA_FLAGS+=(--enable-cpu-offload)
+  fi
+
+elif [[ "${MODE}" == "lossless" ]]; then
+  unset VLLM_OMNI_H3_BLOCK_CACHE VLLM_OMNI_H3_ATTN_CACHE VLLM_OMNI_H3_FFN_CACHE
+  export VLLM_OMNI_NPU_BF16_NZ="${VLLM_OMNI_NPU_BF16_NZ:-1}"
+  export VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS="${OVERLAP_CHUNKS:-0}"
+
+  if (( NPUS >= 8 )); then
+    TP_SIZE=2; USP_SIZE=4; TE_TP_SIZE=8
+  elif (( NPUS >= 4 )); then
+    TP_SIZE=2; USP_SIZE=2; TE_TP_SIZE=4
+  elif (( NPUS >= 2 )); then
+    TP_SIZE=2; USP_SIZE=1; TE_TP_SIZE=2
+  else
+    TP_SIZE=1; USP_SIZE=1; TE_TP_SIZE=1
+    EXTRA_FLAGS+=(--enable-layerwise-offload)
+  fi
+else
+  echo "ERROR: unsupported MODE='${MODE}' (expected 'turbo', 'fast', or 'lossless')" >&2
+  exit 2
+fi
+
+CMD=(
+  vllm serve "${MODEL_PATH}" --omni
+  --host "${HOST}"
+  --port "${PORT}"
+  --served-model-name "${SERVED_MODEL_NAME}"
+  --num-gpus "${NPUS}"
+  --tensor-parallel-size "${TP_SIZE}"
+  --usp "${USP_SIZE}"
+  --text-encoder-tp-size "${TE_TP_SIZE}"
+  --enforce-eager
+  --additional-config "${ADDITIONAL_CFG}"
+  "${EXTRA_FLAGS[@]}"
+)
+
+if [[ -n "${VLLM_EXTRA_ARGS:-}" ]]; then
+  # shellcheck disable=SC2206
+  CMD+=(${VLLM_EXTRA_ARGS})
+fi
+
+echo "=== MiniMax-H3-Image Ascend A3 Launch ==="
+echo "MODE=${MODE} NPUS=${NPUS} TP=${TP_SIZE} USP=${USP_SIZE} TEXT_ENC_TP=${TE_TP_SIZE} PORT=${PORT}"
+echo "MODEL_PATH=${MODEL_PATH}"
+if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
+  echo "ADABSA_2D=${VLLM_OMNI_ADABSA_2D} STRIDE=${VLLM_OMNI_ADABSA_STRIDE} PIN_TEXT=${VLLM_OMNI_ADABSA_PIN_TEXT}/${VLLM_OMNI_ADABSA_PIN_TEXT_ROWS} MASK_REUSE=${VLLM_OMNI_ADABSA_MASK_REUSE} STEP_SPARSITIES=${VLLM_OMNI_ADABSA_STEP_SPARSITIES}"
+  echo "ATTN_CACHE=${VLLM_OMNI_H3_ATTN_CACHE:-none} FFN_CACHE=${VLLM_OMNI_H3_FFN_CACHE:-none} CACHE_QUANT=${VLLM_OMNI_H3_CACHE_QUANT} MOD_MASKLESS=${VLLM_OMNI_NPU_MOD_MASKLESS} OVERLAP=${VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS}"
+fi
+echo "CMD: ${CMD[*]}"
+
+if [[ "${DRY_RUN}" == "1" ]]; then
+  exit 0
+fi
+
+exec "${CMD[@]}"

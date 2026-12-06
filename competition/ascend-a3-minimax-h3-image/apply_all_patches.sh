@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Apply, verify, check status of, or revert all 16 Ascend A3 MiniMax-H3-Image
+# optimization patches (pipeline/01..07 + kernels/01..09) against vLLM-Omni (base eb8b991).
+#
+# Usage:
+#   bash apply_all_patches.sh [--apply|--check|--status|--revert]
+#
+# Environment:
+#   VLLM_OMNI_DIR  Target vllm-omni repo root (default: /vllm-workspace/vllm-omni)
+
+set -euo pipefail
+
+REPO_DIR="${VLLM_OMNI_DIR:-/vllm-workspace/vllm-omni}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATCH_ROOT="${SCRIPT_DIR}/patches"
+
+# Exact verified application order (16 patches on base commit eb8b991):
+#   pipeline/01..06 -> kernels/01..06 -> pipeline/07 -> kernels/07..09.
+# Note: kernels/01b is intentionally omitted because pipeline/03 already adds
+# minimax_h3_publish_denoise_progress() to pipeline_minimax_h3_image.py.
+ALL_PATCHES=(
+  "pipeline/01_npu_adaln_offload_and_fast_cache.patch"
+  "pipeline/02_npu_vae_graphs_and_vectorized_blend.patch"
+  "pipeline/03_pipeline_sync_free_and_progress_and_lazy_vision.patch"
+  "pipeline/04_npu_ulysses_hccl_overlap.patch"
+  "pipeline/05_serving_fast_png_and_ipc.patch"
+  "pipeline/06_zero_copy_image_ipc_and_json.patch"
+  "kernels/01_npu_attention_laser_and_rainfusion.patch"
+  "kernels/02_npu_vae_fused_ops.patch"
+  "kernels/03_npu_int8_nz_and_text_encoder_quant.patch"
+  "kernels/04_npu_dit_fused_ops_and_compile.patch"
+  "kernels/05_npu_eager_vae_batch_and_rope_inplace.patch"
+  "kernels/06_npu_block_boundary_and_adabsa_zero_copy.patch"
+  "pipeline/07_npu_selective_residual_cache.patch"
+  "kernels/07_npu_adabsa_r2_text_pin_mask_reuse_schedule.patch"
+  "kernels/08_npu_maskless_modulation.patch"
+  "kernels/09_npu_zero_precopy_reverse_alltoall.patch"
+)
+
+ACTION="${1:---apply}"
+
+for rel in "${ALL_PATCHES[@]}"; do
+  if [[ ! -f "${PATCH_ROOT}/${rel}" ]]; then
+    echo "ERROR: missing patch file: ${PATCH_ROOT}/${rel}" >&2
+    exit 1
+  fi
+done
+
+collect_patch_files() {
+  local tmp_dir="$1"
+  for rel in "${ALL_PATCHES[@]}"; do
+    local p="${PATCH_ROOT}/${rel}"
+    while IFS= read -r f; do
+      [[ -n "${f}" && -f "${REPO_DIR}/${f}" && ! -f "${tmp_dir}/${f}" ]] || continue
+      mkdir -p "${tmp_dir}/$(dirname "${f}")"
+      cp -p "${REPO_DIR}/${f}" "${tmp_dir}/${f}"
+    done < <(grep -E '^(\+\+\+|---) [ab]/' "${p}" | sed -E 's#^(\+\+\+|---) [ab]/##' | sort -u)
+  done
+  git -C "${tmp_dir}" init -q
+}
+
+case "${ACTION}" in
+  --status|status)
+    echo "=== Target repo: ${REPO_DIR} ==="
+    git -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || true
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all12_status.XXXXXX")"
+    trap 'rm -rf "${TMP_DIR}"' EXIT
+    collect_patch_files "${TMP_DIR}"
+    declare -A STATES
+    for (( i=${#ALL_PATCHES[@]}-1; i>=0; i-- )); do
+      rel="${ALL_PATCHES[$i]}"
+      p="${PATCH_ROOT}/${rel}"
+      if git -C "${TMP_DIR}" apply --reverse "${p}" 2>/dev/null; then
+        STATES["${rel}"]="APPLIED"
+      elif git -C "${TMP_DIR}" apply --check "${p}" 2>/dev/null; then
+        STATES["${rel}"]="READY"
+      else
+        STATES["${rel}"]="UNAPPLIED"
+      fi
+    done
+    for rel in "${ALL_PATCHES[@]}"; do
+      printf "  [%-9s] %s\n" "${STATES[${rel}]}" "${rel}"
+    done
+    ;;
+
+  --check|check)
+    # Verify full sequential application in an isolated temporary sandbox
+    # without mutating REPO_DIR.
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all12_check.XXXXXX")"
+    trap 'rm -rf "${TMP_DIR}"' EXIT
+    collect_patch_files "${TMP_DIR}"
+    for rel in "${ALL_PATCHES[@]}"; do
+      echo "[CHECK] ${rel}"
+      git -C "${TMP_DIR}" apply "${PATCH_ROOT}/${rel}"
+    done
+    echo "ALL 16 PATCHES CHECKED CLEANLY."
+    ;;
+
+  --apply|apply)
+    # Idempotency check: if all 16 reverse cleanly in a sandbox, nothing to do.
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all16_idemp.XXXXXX")"
+    trap 'rm -rf "${TMP_DIR}"' EXIT
+    collect_patch_files "${TMP_DIR}"
+    ALL_ALREADY=1
+    for (( i=${#ALL_PATCHES[@]}-1; i>=0; i-- )); do
+      if ! git -C "${TMP_DIR}" apply --reverse "${PATCH_ROOT}/${ALL_PATCHES[$i]}" 2>/dev/null; then
+        ALL_ALREADY=0
+        break
+      fi
+    done
+    if [[ "${ALL_ALREADY}" == "1" ]]; then
+      echo "ALL 16 PATCHES ALREADY APPLIED."
+      exit 0
+    fi
+    for rel in "${ALL_PATCHES[@]}"; do
+      p="${PATCH_ROOT}/${rel}"
+      if git -C "${REPO_DIR}" apply --reverse --check "${p}" 2>/dev/null; then
+        echo "[SKIP ALREADY APPLIED] ${rel}"
+      else
+        echo "[APPLY] ${rel}"
+        git -C "${REPO_DIR}" apply "${p}"
+      fi
+    done
+    echo "ALL 16 PATCHES APPLIED CLEANLY."
+    ;;
+
+  --revert|revert)
+    for (( i=${#ALL_PATCHES[@]}-1; i>=0; i-- )); do
+      rel="${ALL_PATCHES[$i]}"
+      p="${PATCH_ROOT}/${rel}"
+      if git -C "${REPO_DIR}" apply --reverse --check "${p}" 2>/dev/null; then
+        echo "[REVERT] ${rel}"
+        git -C "${REPO_DIR}" apply --reverse "${p}"
+      else
+        echo "[SKIP NOT APPLIED] ${rel}"
+      fi
+    done
+    echo "ALL 16 PATCHES REVERTED."
+    ;;
+
+  *)
+    echo "Usage: $0 [--apply|--check|--status|--revert]" >&2
+    exit 2
+    ;;
+esac

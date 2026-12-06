@@ -1,0 +1,300 @@
+diff --git a/vllm_omni/diffusion/executor/multiproc_executor.py b/vllm_omni/diffusion/executor/multiproc_executor.py
+index 026350d..f332a2e 100644
+--- a/vllm_omni/diffusion/executor/multiproc_executor.py
++++ b/vllm_omni/diffusion/executor/multiproc_executor.py
+@@ -36,6 +36,7 @@ from vllm_omni.diffusion.offloader.config import (
+ from vllm_omni.diffusion.sched.request_scheduler import build_request_batch_sampling_params_key
+ from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
+ from vllm_omni.diffusion.worker import WorkerProc
++from vllm_omni.platforms import current_omni_platform
+ 
+ if TYPE_CHECKING:
+     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
+@@ -46,6 +47,8 @@ logger = init_logger(__name__)
+ _DEQUEUE_TIMEOUT_S = 5.0
+ _DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
+ _WORKER_SHUTDOWN_GRACE_S = 15.0
++# TorchNPU runtime finalization can outlast application-level worker cleanup.
++_NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
+ _WORKER_TERMINATE_GRACE_S = 5.0
+ _WORKER_KILL_GRACE_S = 5.0
+ _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+@@ -136,8 +139,11 @@ class _ExecutorShutdownCleaner:
+ 
+         if self.processes:
+             alive = [proc for proc in self.processes if proc.is_alive()]
++            shutdown_grace = (
++                _NPU_WORKER_SHUTDOWN_GRACE_S if current_omni_platform.is_npu() else _WORKER_SHUTDOWN_GRACE_S
++            )
+             for action, grace in (
+-                (None, _WORKER_SHUTDOWN_GRACE_S),
++                (None, shutdown_grace),
+                 ("terminate", _WORKER_TERMINATE_GRACE_S),
+                 ("kill", _WORKER_KILL_GRACE_S),
+             ):
+diff --git a/vllm_omni/diffusion/stage_diffusion_client.py b/vllm_omni/diffusion/stage_diffusion_client.py
+index e8bffdf..c2b54da 100644
+--- a/vllm_omni/diffusion/stage_diffusion_client.py
++++ b/vllm_omni/diffusion/stage_diffusion_client.py
+@@ -35,6 +35,7 @@ from vllm_omni.engine.stage_client import StageClientBase
+ from vllm_omni.engine.stage_init_utils import StageMetadata
+ from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
+ from vllm_omni.outputs import OmniRequestOutput
++from vllm_omni.platforms import current_omni_platform
+ 
+ if TYPE_CHECKING:
+     from vllm_omni.diffusion.data import OmniDiffusionConfig
+@@ -544,6 +545,11 @@ class StageDiffusionClient(StageClientBase):
+                         10.0,
+                     )
+                     self._proc_manager.shutdown(timeout=10.0)
++            elif current_omni_platform.is_npu() and self._proc_manager.uses_multiproc:
++                # Allow the executor's 60s worker grace and escalation windows.
++                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=80.0)
++                if not stopped:
++                    self._proc_manager.shutdown(timeout=10.0)
+             else:
+                 self._proc_manager.shutdown(timeout=10.0)
+ 
+diff --git a/vllm_omni/diffusion/stage_diffusion_proc.py b/vllm_omni/diffusion/stage_diffusion_proc.py
+index baee918..4fcc83d 100644
+--- a/vllm_omni/diffusion/stage_diffusion_proc.py
++++ b/vllm_omni/diffusion/stage_diffusion_proc.py
+@@ -38,6 +38,7 @@ from vllm_omni.diffusion.data import (
+     is_diffusion_request_started_output,
+ )
+ from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
++from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+ from vllm_omni.diffusion.request import OmniDiffusionRequest
+ from vllm_omni.distributed.omni_connectors.utils.serialization import (
+     OmniMsgpackDecoder,
+@@ -53,7 +54,6 @@ from vllm_omni.outputs import OmniRequestOutput
+ 
+ if TYPE_CHECKING:
+     from vllm_omni.diffusion.data import OmniDiffusionConfig
+-    from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+ 
+ logger = init_logger(__name__)
+ 
+@@ -833,6 +833,7 @@ class StageDiffusionProcManager:
+         omni_stage_id: int | None = None,
+         omni_replica_id: int = 0,
+     ) -> None:
++        self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
+         handshake_address = handshake_address or get_open_zmq_ipc_path()
+         addresses = addresses or EngineZmqAddresses(
+             inputs=[get_open_zmq_ipc_path()],
+@@ -877,6 +878,7 @@ class StageDiffusionProcManager:
+     ) -> StageDiffusionProcManager:
+         """Launch a headless diffusion backend that connects to head-owned sockets."""
+         self = cls.__new__(cls)
++        self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
+         ctx = get_mp_context()
+         proc = ctx.Process(
+             target=StageDiffusionProc.run_diffusion_proc,
+diff --git a/vllm_omni/distributed/omni_connectors/utils/serialization.py b/vllm_omni/distributed/omni_connectors/utils/serialization.py
+index 6064b8f..864c08d 100644
+--- a/vllm_omni/distributed/omni_connectors/utils/serialization.py
++++ b/vllm_omni/distributed/omni_connectors/utils/serialization.py
+@@ -117,7 +117,7 @@ class OmniMsgpackEncoder:
+         }
+ 
+     def _encode_pil_image(self, img: Image.Image) -> dict[str, Any]:
+-        """Encode PIL.Image to dict."""
++        """Encode PIL.Image to dict without an extra raw-bytes copy."""
+         arr = np.asarray(img, dtype=np.uint8)
+         if not arr.flags.c_contiguous:
+             arr = np.ascontiguousarray(arr)
+@@ -125,7 +125,7 @@ class OmniMsgpackEncoder:
+             _PIL_IMAGE_MARKER: True,
+             "mode": img.mode,
+             "shape": list(arr.shape),
+-            "data": arr.tobytes(),
++            "data": memoryview(arr),
+         }
+ 
+     def _encode_request_output(self, obj: RequestOutput) -> dict[str, Any]:
+diff --git a/vllm_omni/entrypoints/openai/api_server.py b/vllm_omni/entrypoints/openai/api_server.py
+index 23f8d77..cd05967 100644
+--- a/vllm_omni/entrypoints/openai/api_server.py
++++ b/vllm_omni/entrypoints/openai/api_server.py
+@@ -2479,13 +2479,17 @@ async def generate_images(
+         stage_durations = getattr(result, "stage_durations", None)
+         peak_memory_mb = getattr(result, "peak_memory_mb", None)
+         response_metrics = getattr(result, "metrics", None) if request.return_stage_metrics else None
+-        return _image_json_response(
+-            _build_image_generation_response(
+-                images=images,
+-                request=request,
+-                stage_durations=stage_durations,
+-                peak_memory_mb=peak_memory_mb,
+-                response_metrics=response_metrics,
++        # Offload CPU-heavy PNG + base64 + JSON response encoding off the event
++        # loop so concurrent requests keep feeding the diffusion workers.
++        return await asyncio.to_thread(
++            lambda: _image_json_response(
++                _build_image_generation_response(
++                    images=images,
++                    request=request,
++                    stage_durations=stage_durations,
++                    peak_memory_mb=peak_memory_mb,
++                    response_metrics=response_metrics,
++                )
+             )
+         )
+ 
+diff --git a/vllm_omni/entrypoints/openai/image_api_utils.py b/vllm_omni/entrypoints/openai/image_api_utils.py
+index f8905ed..0a3b6fc 100644
+--- a/vllm_omni/entrypoints/openai/image_api_utils.py
++++ b/vllm_omni/entrypoints/openai/image_api_utils.py
+@@ -22,6 +22,7 @@ See ``openai/README.md`` and ``images/README.md`` (utils vs helpers, no overlap)
+ """
+ 
+ import io
++import os
+ import struct
+ import zlib
+ from concurrent.futures import ThreadPoolExecutor
+@@ -138,8 +139,9 @@ def encode_image_base64_with_compression(
+ _UNCOMPRESSED_PNG_MODES = {"L": (0, 1), "RGB": (2, 3), "RGBA": (6, 4)}
+ _STORED_BLOCK = 65535
+ _IDAT_CHUNK = 8 << 20
+-_PNG_THREADS = 8
++_PNG_THREADS = min(16, max(8, os.cpu_count() or 8))
+ _PNG_POOL: ThreadPoolExecutor | None = None
++_MOD_ADLER = 65521
+ 
+ 
+ def _png_pool() -> ThreadPoolExecutor:
+@@ -149,6 +151,34 @@ def _png_pool() -> ThreadPoolExecutor:
+     return _PNG_POOL
+ 
+ 
++def _drop_png_pool_after_fork() -> None:
++    # A forked child inherits the pool reference without its worker threads.
++    global _PNG_POOL
++    _PNG_POOL = None
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_drop_png_pool_after_fork)
++
++
++def _adler32_combine(adler1: int, adler2: int, len2: int) -> int:
++    """Combine two Adler-32 checksums in O(1) (identical to zlib adler32_combine)."""
++    rem = len2 % _MOD_ADLER
++    sum1 = adler1 & 0xFFFF
++    sum2 = (rem * sum1) % _MOD_ADLER
++    sum1 += (adler2 & 0xFFFF) + _MOD_ADLER - 1
++    sum2 += ((adler1 >> 16) & 0xFFFF) + ((adler2 >> 16) & 0xFFFF) + _MOD_ADLER - rem
++    if sum1 >= _MOD_ADLER:
++        sum1 -= _MOD_ADLER
++    if sum1 >= _MOD_ADLER:
++        sum1 -= _MOD_ADLER
++    if sum2 >= (_MOD_ADLER << 1):
++        sum2 -= _MOD_ADLER << 1
++    if sum2 >= _MOD_ADLER:
++        sum2 -= _MOD_ADLER
++    return sum1 | (sum2 << 16)
++
++
+ def _parallel_ranges(fn, total: int) -> None:
+     """Run ``fn(start, stop)`` over ``total`` items split across the pool (numpy
+     copies and zlib checksums release the GIL)."""
+@@ -161,13 +191,92 @@ def _parallel_ranges(fn, total: int) -> None:
+ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+     """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
+ 
+-    Every scanline uses filter type None and the zlib stream holds stored
+-    deflate blocks, so this decodes to exactly the pixels of ``image``. The
+-    file is assembled in one buffer with the copies and checksums spread over
+-    a thread pool; it is several times faster than PIL's level-0 encoder.
++    Every scanline uses filter type None and the zlib stream holds row-aligned
++    stored deflate blocks written directly into the final IDAT buffer in one
++    parallel pass with parallel Adler-32 and CRC-32 checksums. Decodes
++    bit-identically to ``image`` while cutting temporary buffers from 3x to 1x.
+     """
+     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
+     width, height = image.size
++    row_bytes = 1 + width * channels
++    if row_bytes <= _STORED_BLOCK and height > 0:
++        pixels = np.asarray(image, dtype=np.uint8).reshape(height, width * channels)
++        rows_per_block = _STORED_BLOCK // row_bytes
++        blocks = (height + rows_per_block - 1) // rows_per_block
++        blocks_per_chunk = max(1, (blocks + _PNG_THREADS - 1) // _PNG_THREADS)
++        chunks = (blocks + blocks_per_chunk - 1) // blocks_per_chunk
++
++        ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
++        head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
++        end = _png_chunk(b"IEND", b"")
++
++        chunk_specs = []
++        pos = len(head)
++        for ci in range(chunks):
++            b0 = ci * blocks_per_chunk
++            b1 = min(blocks, b0 + blocks_per_chunk)
++            r0 = b0 * rows_per_block
++            r1 = min(height, b1 * rows_per_block)
++            n_blk = b1 - b0
++            payload_len = (2 if ci == 0 else 0) + (r1 - r0) * row_bytes + 5 * n_blk + (4 if ci == chunks - 1 else 0)
++            chunk_specs.append((ci, pos, b0, b1, payload_len))
++            pos += 8 + payload_len + 4
++        output = np.empty(pos + len(end), dtype=np.uint8)
++        output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
++        output[pos:] = np.frombuffer(end, dtype=np.uint8)
++        idat_crc = zlib.crc32(b"IDAT")
++        adlers = [1] * chunks
++        raw_lens = [0] * chunks
++
++        def fill_chunk(spec: tuple[int, int, int, int, int]) -> None:
++            ci, out_pos, b0, b1, payload_len = spec
++            output[out_pos : out_pos + 8] = np.frombuffer(struct.pack(">I", payload_len) + b"IDAT", dtype=np.uint8)
++            cur = out_pos + 8
++            if ci == 0:
++                output[cur] = 0x78
++                output[cur + 1] = 0x01
++                cur += 2
++            adl = 1
++            rlen = 0
++            for b in range(b0, b1):
++                rb0 = b * rows_per_block
++                rb1 = min(height, rb0 + rows_per_block)
++                n_rows = rb1 - rb0
++                blen = n_rows * row_bytes
++                output[cur] = 1 if b == blocks - 1 else 0
++                output[cur + 1] = blen & 0xFF
++                output[cur + 2] = blen >> 8
++                output[cur + 3] = (~blen) & 0xFF
++                output[cur + 4] = (~blen >> 8) & 0xFF
++                cur += 5
++                block_view = output[cur : cur + blen].reshape(n_rows, row_bytes)
++                block_view[:, 0] = 0
++                block_view[:, 1:] = pixels[rb0:rb1]
++                adl = zlib.adler32(memoryview(output[cur : cur + blen]), adl)
++                rlen += blen
++                cur += blen
++            adlers[ci] = adl
++            raw_lens[ci] = rlen
++            if ci < chunks - 1:
++                crc = zlib.crc32(memoryview(output[out_pos + 8 : out_pos + 8 + payload_len]), idat_crc) & 0xFFFFFFFF
++                output[out_pos + 8 + payload_len : out_pos + 12 + payload_len] = np.frombuffer(
++                    struct.pack(">I", crc), dtype=np.uint8
++                )
++
++        list(_png_pool().map(fill_chunk, chunk_specs))
++        total_adler = adlers[0]
++        for ci in range(1, chunks):
++            total_adler = _adler32_combine(total_adler, adlers[ci], raw_lens[ci])
++        _, out_pos, _, _, payload_len = chunk_specs[-1]
++        output[out_pos + 8 + payload_len - 4 : out_pos + 8 + payload_len] = np.frombuffer(
++            struct.pack(">I", total_adler & 0xFFFFFFFF), dtype=np.uint8
++        )
++        crc = zlib.crc32(memoryview(output[out_pos + 8 : out_pos + 8 + payload_len]), idat_crc) & 0xFFFFFFFF
++        output[out_pos + 8 + payload_len : out_pos + 12 + payload_len] = np.frombuffer(
++            struct.pack(">I", crc), dtype=np.uint8
++        )
++        return output.data.cast("B")
++
+     pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
+     raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
+ 

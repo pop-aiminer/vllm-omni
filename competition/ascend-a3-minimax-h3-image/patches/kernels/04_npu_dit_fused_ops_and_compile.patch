@@ -1,0 +1,323 @@
+diff --git a/vllm_omni/diffusion/layers/fused_qk_norm_rope.py b/vllm_omni/diffusion/layers/fused_qk_norm_rope.py
+--- a/vllm_omni/diffusion/layers/fused_qk_norm_rope.py
++++ b/vllm_omni/diffusion/layers/fused_qk_norm_rope.py
+@@ -37,6 +37,8 @@
+ """
+ 
+ from __future__ import annotations
++
++import os
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -561,34 +563,44 @@
+     )
+ 
+ 
++def _npu_get_expanded_cos_sin(
++    rope_table: torch.Tensor,
++    rotary_dim: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Expand half-width cos/sin once per rope_table (freed automatically with rope_table)."""
++    if rope_table.is_inference():
++        version = -1
++    else:
++        try:
++            version = int(rope_table._version)
++        except RuntimeError:
++            version = -1
++    cached = getattr(rope_table, "_npu_cos_sin_cache", None)
++    if cached is not None and cached[0] == rotary_dim and cached[1] == version:
++        return cached[2], cached[3]
++    half = rotary_dim // 2
++    cos = rope_table[..., :half].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2).contiguous()
++    sin = rope_table[..., half:].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2).contiguous()
++    try:
++        rope_table._npu_cos_sin_cache = (rotary_dim, version, cos, sin)
++    except Exception:
++        pass
++    return cos, sin
++
++
+ def _npu_apply_rope_table(
+     x: torch.Tensor,
+     rope_table: torch.Tensor,
+     rotary_dim: int,
++    *,
++    cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+ ) -> torch.Tensor:
+-    """Apply H3's rotary dimensions through Ascend's fused rotary kernel.
+-
+-    ``torch_npu.npu_rotary_mul`` takes a 4-D BSND tensor, whereas MiniMax-H3
+-    keeps packed activations as ``[tokens, heads, head_dim]``; normalize the
+-    3-D layout to BSND and restore it afterwards. The kernel receives the
+-    half-width cos/sin values from the packed table; expand them to H3's
+-    non-interleaved 96-D rotary layout. The 32 non-rotary head dimensions
+-    bypass the kernel.
+-    """
++    """Apply H3's rotary dimensions through Ascend's fused rotary kernel."""
+     import torch_npu
+ 
+-    half = rotary_dim // 2
+     x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
+-    cos = rope_table[..., :half]
+-    sin = rope_table[..., half:]
+-
+-    # npu_rotary_mul uses BSND and full rotary-width cos/sin. H3 uses
+-    # NeoX/rotated-half ordering, so duplicate rather than interleave the
+-    # half-width table along the final dimension.
+-    cos = cos.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
+-    sin = sin.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
++    cos, sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim) if cos_sin is None else cos_sin
+     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
+-
+     return torch.cat((x_rot, x_pass), dim=-1)
+ 
+ 
+@@ -601,14 +613,20 @@
+     eps: float,
+     rotary_dim: int,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    """Use Ascend RMSNorm and RoPE fused primitives for MiniMax-H3 DiT."""
++    """Use Ascend RMSNorm and RoPE fused primitives (or opt-in Triton-Ascend) for MiniMax-H3 DiT."""
++    if HAS_TRITON and os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "0") == "1":
++        return (
++            _launch_fused_rms_norm_rope(q, q_weight, rope_table, eps),
++            _launch_fused_rms_norm_rope(k, k_weight, rope_table, eps),
++        )
+     import torch_npu
+ 
++    cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
+     q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
+     k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
+     return (
+-        _npu_apply_rope_table(q_norm, rope_table, rotary_dim),
+-        _npu_apply_rope_table(k_norm, rope_table, rotary_dim),
++        _npu_apply_rope_table(q_norm, rope_table, rotary_dim, cos_sin=cos_sin),
++        _npu_apply_rope_table(k_norm, rope_table, rotary_dim, cos_sin=cos_sin),
+     )
+ 
+ 
+diff --git a/vllm_omni/diffusion/layers/indexed_modulation.py b/vllm_omni/diffusion/layers/indexed_modulation.py
+--- a/vllm_omni/diffusion/layers/indexed_modulation.py
++++ b/vllm_omni/diffusion/layers/indexed_modulation.py
+@@ -3,6 +3,8 @@
+ """Fused indexed modulation with FP32 accumulation."""
+ 
+ from __future__ import annotations
++
++import os
+ 
+ import torch
+ from vllm.triton_utils import tl, triton
+@@ -171,6 +173,92 @@
+         output,
+         mask=mask,
+     )
++
++
++@triton.jit
++def _rms_norm_indexed_scale_shift_multirow_kernel(
++    output_ptr,
++    x_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    total_rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_x_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    block_n: tl.constexpr,
++    rows_per_prog: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    columns = tl.arange(0, block_n)
++    mask = columns < hidden_size
++    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
++    base_row = pid * rows_per_prog
++    for r in tl.static_range(rows_per_prog):
++        row = base_row + r
++        if row < total_rows:
++            index = tl.load(indices_ptr + row * stride_indices)
++            x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
++            variance = tl.sum(x * x, axis=0) / hidden_size
++            normalized = x * tl.rsqrt(variance + eps) * weight
++            shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
++            scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0).to(tl.float32)
++            tl.store(output_ptr + row * hidden_size + columns, normalized * (1.0 + scale) + shift, mask=mask)
++
++
++@triton.jit
++def _indexed_gate_rms_norm_scale_shift_multirow_kernel(
++    residual_out_ptr,
++    modulated_out_ptr,
++    residual_ptr,
++    gate_ptr,
++    branch_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    total_rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_residual_row,
++    stride_gate_row,
++    stride_branch_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    block_n: tl.constexpr,
++    rows_per_prog: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    columns = tl.arange(0, block_n)
++    mask = columns < hidden_size
++    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
++    base_row = pid * rows_per_prog
++    for r in tl.static_range(rows_per_prog):
++        row = base_row + r
++        if row < total_rows:
++            index = tl.load(indices_ptr + row * stride_indices)
++            residual = tl.load(residual_ptr + row * stride_residual_row + columns, mask=mask, other=0.0).to(tl.float32)
++            gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=0.0).to(tl.float32)
++            branch = tl.load(branch_ptr + row * stride_branch_row + columns, mask=mask, other=0.0).to(tl.float32)
++            updated = (residual + gate * branch).to(tl.bfloat16).to(tl.float32)
++            tl.store(residual_out_ptr + row * hidden_size + columns, updated, mask=mask)
++            variance = tl.sum(updated * updated, axis=0) / hidden_size
++            normalized = updated * tl.rsqrt(variance + eps) * weight
++            shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
++            scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0).to(tl.float32)
++            tl.store(modulated_out_ptr + row * hidden_size + columns, normalized * (1.0 + scale) + shift, mask=mask)
++
++
++def _npu_multirow_setting(device_type: str) -> int:
++    if device_type != "npu":
++        return 0
++    val = int(os.getenv("VLLM_OMNI_NPU_MOD_MULTIROW", "0") or "0")
++    return val if val in (2, 3, 4, 8) else 0
+ 
+ 
+ def indexed_scale_shift_(
+@@ -258,6 +346,27 @@
+         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
+     output = torch.empty_like(x)
+     rows, hidden_size = x.shape
++    rpp = _npu_multirow_setting(x.device.type)
++    if rows and rpp:
++        idx32 = indices.to(torch.int32) if indices.dtype != torch.int32 else indices
++        _rms_norm_indexed_scale_shift_multirow_kernel[(triton.cdiv(rows, rpp),)](
++            output,
++            x,
++            weight,
++            shift,
++            scale,
++            idx32,
++            rows,
++            hidden_size=hidden_size,
++            eps=eps,
++            stride_x_row=x.stride(0),
++            stride_shift_row=shift.stride(0),
++            stride_scale_row=scale.stride(0),
++            stride_indices=idx32.stride(0),
++            block_n=triton.next_power_of_2(hidden_size),
++            rows_per_prog=rpp,
++        )
++        return output
+     if rows:
+         _launch_row_chunks(
+             _rms_norm_indexed_scale_shift_kernel,
+@@ -306,6 +415,32 @@
+     residual_out = torch.empty_like(residual)
+     modulated_out = torch.empty_like(residual)
+     rows, hidden_size = residual.shape
++    rpp = _npu_multirow_setting(residual.device.type)
++    if rows and rpp:
++        idx32 = indices.to(torch.int32) if indices.dtype != torch.int32 else indices
++        _indexed_gate_rms_norm_scale_shift_multirow_kernel[(triton.cdiv(rows, rpp),)](
++            residual_out,
++            modulated_out,
++            residual,
++            gate,
++            branch,
++            weight,
++            shift,
++            scale,
++            idx32,
++            rows,
++            hidden_size=hidden_size,
++            eps=eps,
++            stride_residual_row=residual.stride(0),
++            stride_gate_row=gate.stride(0),
++            stride_branch_row=branch.stride(0),
++            stride_shift_row=shift.stride(0),
++            stride_scale_row=scale.stride(0),
++            stride_indices=idx32.stride(0),
++            block_n=triton.next_power_of_2(hidden_size),
++            rows_per_prog=rpp,
++        )
++        return residual_out, modulated_out
+     if rows:
+         _launch_row_chunks(
+             _indexed_gate_rms_norm_scale_shift_kernel,
+diff --git a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+--- a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
++++ b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+@@ -259,8 +259,18 @@
+ 
+ 
+ def _image_packed_seq_len(used_rows: int) -> int:
+-    """Used rows (text + target + references) rounded up to 16, plus 16 rows."""
+-    return ((used_rows + 15) // 16) * 16 + 16
++    """Used rows (text + target + references) rounded up to 16, plus 16 rows.
++
++    When ``VLLM_OMNI_H3_SEQ_BUCKET`` (e.g. ``16640``) is set, pins all prompts
++    with ``min_len <= bucket`` to one static packed shape so MindIE-SD / ACLGraph
++    compilation never recompiles across varying prompt lengths while keeping
++    outputs bit-identical (padding rows live in document 1).
++    """
++    min_len = ((used_rows + 15) // 16) * 16 + 16
++    bucket = int(os.getenv("VLLM_OMNI_H3_SEQ_BUCKET", "0") or "0")
++    if bucket > 0 and min_len <= bucket:
++        return bucket
++    return min_len
+ 
+ 
+ def _upright_rgb(image: Image.Image) -> Image.Image:
+@@ -461,14 +471,24 @@
+         )
+ 
+     def setup_compile(self) -> None:
+-        """Keep the DiT eager; CUDA graphs still replay the VAE tile decode.
+-
+-        Each request packs its own text/reference/target row counts, so
+-        regional compilation of the DiT blocks recompiles past dynamo's limit
+-        and falls back to eager without a measured speedup, while changing
+-        the DiT numerics. The VAE graphs (``enable_cuda_graph_decode``) keep
+-        the eager kernels and are therefore output-preserving.
+-        """
++        """Keep the DiT eager by default; opt-in MindIE-SD / ACLGraph via VLLM_OMNI_NPU_DIT_COMPILE."""
++        mode = os.getenv("VLLM_OMNI_NPU_DIT_COMPILE", "off").lower()
++        enforce_eager = bool(getattr(self.od_config, "enforce_eager", False))
++        if self.device.type == "npu" and not enforce_eager and mode in ("mindiesd", "aclgraph", "aclgraph_compile"):
++            from mindiesd.compilation import CompilationConfig, MindieSDBackend
++
++            CompilationConfig.aclgraph_only = mode == "aclgraph"
++            CompilationConfig.aclgraph_with_compile = mode == "aclgraph_compile"
++            backend = MindieSDBackend()
++            for idx, block in enumerate(self.transformer.blocks):
++                self.transformer.blocks[idx] = torch.compile(block, backend=backend)
++            logger.info(
++                "MiniMax-H3-Image: compiled %d DiT blocks with MindieSDBackend (mode=%s, seq_bucket=%s)",
++                len(self.transformer.blocks),
++                mode,
++                os.getenv("VLLM_OMNI_H3_SEQ_BUCKET", "0"),
++            )
++            return
+         logger.info("MiniMax-H3-Image: DiT stays eager; VAE tile decode uses CUDA graphs: %s", self._vae_cuda_graph)
+ 
+     # -- checkpoint resolution ----------------------------------------------

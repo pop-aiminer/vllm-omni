@@ -1,0 +1,154 @@
+diff --git a/vllm_omni/diffusion/attention/backends/rainfusion_attn.py b/vllm_omni/diffusion/attention/backends/rainfusion_attn.py
+--- a/vllm_omni/diffusion/attention/backends/rainfusion_attn.py
++++ b/vllm_omni/diffusion/attention/backends/rainfusion_attn.py
+@@ -839,13 +839,19 @@
+                                 _RF_SINGLE_FRAME_PERM_CACHE.popitem(last=False)
+                         else:
+                             perm_2d, inv_2d = cached_2d[0], cached_2d[1]
+-                        q = q.index_select(1, perm_2d)
+-                        k = k.index_select(1, perm_2d)
+-                        v = v.index_select(1, perm_2d)
+-
+-            q_bnsd = q.transpose(1, 2).contiguous()
+-            k_bnsd = k.transpose(1, 2).contiguous()
+-            v_bnsd = v.transpose(1, 2).contiguous()
++                        # Single-pass transpose + gather: index_select on transposed view
++                        # produces a contiguous BNSD tensor directly (avoids 3x118MB extra copies).
++                        q_bnsd = q.transpose(1, 2).index_select(2, perm_2d)
++                        k_bnsd = k.transpose(1, 2).index_select(2, perm_2d)
++                        v_bnsd = v.transpose(1, 2).index_select(2, perm_2d)
++                        if not q_bnsd.is_contiguous():
++                            q_bnsd = q_bnsd.contiguous()
++                            k_bnsd = k_bnsd.contiguous()
++                            v_bnsd = v_bnsd.contiguous()
++            if inv_2d is None:
++                q_bnsd = q.transpose(1, 2).contiguous()
++                k_bnsd = k.transpose(1, 2).contiguous()
++                v_bnsd = v.transpose(1, 2).contiguous()
+             smask, sct = get_estimate_mask(
+                 q_bnsd,
+                 k_bnsd,
+@@ -871,8 +877,11 @@
+                 input_layout="BNSD",
+                 sparse_size=_BLOCK_SIZE,
+             )
+-            out_bsnd = out_bnsd.transpose(1, 2).contiguous()
+-            return out_bsnd.index_select(1, inv_2d) if inv_2d is not None else out_bsnd
++            if inv_2d is not None:
++                # Single-pass transpose + inverse gather -> directly contiguous BSND (saves 118MB copy).
++                out_bsnd = out_bnsd.transpose(1, 2).index_select(1, inv_2d)
++                return out_bsnd if out_bsnd.is_contiguous() else out_bsnd.contiguous()
++            return out_bnsd.transpose(1, 2).contiguous()
+ 
+         video_spans = plan.video_spans
+         if video_spans is None:
+diff --git a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
+--- a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
++++ b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
+@@ -824,13 +824,20 @@
+         reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
+         reference_kv_compact: bool = False,
+         vdn_window: VDNLayout | None = None,
+-    ) -> torch.Tensor:
++        pending_gate: torch.Tensor | None = None,
++        pending_branch: torch.Tensor | None = None,
++        return_pending: bool = False,
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
+         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
+ 
+         Each block computes AdaLN parameters once, then applies
+         norm1 -> scale/shift -> attention -> gated residual, followed by
+         norm2 -> scale/shift -> MLP -> gated residual.
++
++        When ``pending_gate`` and ``pending_branch`` are supplied from the
++        preceding block's MLP, their residual add is fused with this block's
++        leading RMSNorm + AdaLN into one ``indexed_gate_rms_norm_scale_shift``.
+         """
+         (
+             shift_msa,
+@@ -841,15 +848,27 @@
+             gate_mlp,
+         ) = self.adaln_proj(t_emb)
+ 
+-        residual = x
+-        h = rms_norm_indexed_scale_shift(
+-            x,
+-            self.norm1.weight,
+-            shift_msa,
+-            scale_msa,
+-            combined_indices,
+-            self.norm1.variance_epsilon,
+-        )
++        if pending_gate is not None and pending_branch is not None:
++            residual, h = indexed_gate_rms_norm_scale_shift(
++                x,
++                pending_gate,
++                pending_branch,
++                self.norm1.weight,
++                shift_msa,
++                scale_msa,
++                combined_indices,
++                self.norm1.variance_epsilon,
++            )
++        else:
++            residual = x
++            h = rms_norm_indexed_scale_shift(
++                x,
++                self.norm1.weight,
++                shift_msa,
++                scale_msa,
++                combined_indices,
++                self.norm1.variance_epsilon,
++            )
+         h = self.attn(
+             h,
+             rope_table=rope_table,
+@@ -877,4 +896,6 @@
+         )
+         residual = x
+         h = self.mlp(h)
++        if return_pending:
++            return residual, gate_mlp, h
+         return indexed_gate(residual, gate_mlp, h, combined_indices)
+diff --git a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+--- a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
++++ b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+@@ -1660,8 +1660,18 @@
+             else:
+                 self.adaln_cache.prepare(t_emb)
+ 
++        import os as _os
++        fuse_boundaries = (
++            not hints
++            and len(self.blocks) > 1
++            and _os.getenv("VLLM_OMNI_H3_BLOCK_BOUNDARY_FUSE", "1") != "0"
++        )
++        last_block_index = len(self.blocks) - 1
++        pending_gate: torch.Tensor | None = None
++        pending_branch: torch.Tensor | None = None
+         for block_index, block in enumerate(self.blocks):
+-            hidden = block(
++            defer_gate = fuse_boundaries and block_index < last_block_index
++            result = block(
+                 hidden,
+                 t_emb=t_emb,
+                 combined_indices=block_combined,
+@@ -1675,7 +1685,16 @@
+                 reference_kv_state=reference_kv_state,
+                 reference_kv_compact=compact_reference,
+                 vdn_window=vdn_window,
+-            )
++                pending_gate=pending_gate,
++                pending_branch=pending_branch,
++                return_pending=defer_gate,
++            )
++            if defer_gate:
++                hidden, pending_gate, pending_branch = result
++            else:
++                hidden = result
++                pending_gate = None
++                pending_branch = None
+             if block_index in hints:
+                 hidden = hidden + hints.pop(block_index) * control_scale
+         if local_len == seq_len:

@@ -1,0 +1,324 @@
+diff --git a/vllm_omni/diffusion/cache/exact_projection_cache.py b/vllm_omni/diffusion/cache/exact_projection_cache.py
+index 896dbc4..b49843e 100644
+--- a/vllm_omni/diffusion/cache/exact_projection_cache.py
++++ b/vllm_omni/diffusion/cache/exact_projection_cache.py
+@@ -45,6 +45,8 @@ class ExactProjectionCache:
+         self._bytes = 0
+         self._input: weakref.ReferenceType[torch.Tensor] | None = None
+         self._key: str | None = None
++        self._batch_all_hit_key: str | None = None
++        self._batch_all_hit_modules: frozenset[str] = frozenset()
+         self.hits = self.misses = 0
+ 
+     def clear(self) -> None:
+@@ -52,15 +54,69 @@ class ExactProjectionCache:
+         self._bytes = 0
+         self._input = None
+         self._key = None
++        self._batch_all_hit_key = None
++        self._batch_all_hit_modules = frozenset()
+ 
+     def prepare(self, embedding: torch.Tensor) -> None:
+         self._input = None
+         self._key = None
++        self._batch_all_hit_key = None
++        self._batch_all_hit_modules = frozenset()
+         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
+             return
+         self._key = tensor_digest(embedding)
+         self._input = weakref.ref(embedding)
+ 
++    @staticmethod
++    def _tp_vote_all_hit(hit: bool, device: torch.device) -> bool:
++        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
++
++        world_size = get_tensor_model_parallel_world_size()
++        if world_size <= 1:
++            return hit
++        tp_group = get_tp_group()
++        cpu_group = getattr(tp_group, "cpu_group", None)
++        if cpu_group is not None and torch.distributed.is_initialized():
++            vote_cpu = torch.tensor([int(hit)], dtype=torch.int32)
++            torch.distributed.all_reduce(vote_cpu, group=cpu_group)
++            return int(vote_cpu.item()) == world_size
++        vote = torch.tensor([int(hit)], device=device, dtype=torch.int32)
++        return int(tp_group.all_reduce(vote).item()) == world_size
++
++    @torch.compiler.disable
++    def prepare_batch_vote(
++        self,
++        embedding: torch.Tensor,
++        named_modules: tuple[tuple[str, nn.Module], ...],
++    ) -> None:
++        """Prepare cache key and perform one collective hit-vote for all modules.
++
++        Under TP>1, voting once per step over the CPU gloo group eliminates
++        per-layer device all-reduce and stream synchronizations (e.g. 51 syncs
++        per denoising step on MiniMax-H3).
++        """
++        self.prepare(embedding)
++        if self._key is None or not named_modules:
++            return
++        settings = self._numerical_settings(embedding.device.type)
++        all_local_hit = True
++        for name, module in named_modules:
++            cached = self._entries.get((self._key, name, settings))
++            if cached is None or self._has_forward_hooks(module):
++                all_local_hit = False
++                break
++            try:
++                sig = self._signature(module)
++            except RuntimeError:
++                all_local_hit = False
++                break
++            if cached[0] != sig:
++                all_local_hit = False
++                break
++        if self._tp_vote_all_hit(all_local_hit, embedding.device):
++            self._batch_all_hit_key = self._key
++            self._batch_all_hit_modules = frozenset(name for name, _ in named_modules)
++
+     @staticmethod
+     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
+         # A projection may enter its own autocast context after prepare().
+@@ -117,6 +173,11 @@ class ExactProjectionCache:
+         ):
+             return compute()
+         key = self._key, name, self._numerical_settings(embedding.device.type)
++        if self._key == self._batch_all_hit_key and name in self._batch_all_hit_modules:
++            cached = self._entries.get(key)
++            if cached is not None:
++                self.hits += 1
++                return cached[1]
+         signature: tuple[Any, ...] | None
+         try:
+             signature = self._signature(module)
+@@ -130,12 +191,11 @@ class ExactProjectionCache:
+             signature = None
+         cached = self._entries.get(key)
+         hit = signature is not None and cached is not None and cached[0] == signature
+-        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
++        from vllm.distributed import get_tensor_model_parallel_world_size
+ 
+         world_size = get_tensor_model_parallel_world_size()
+         if world_size > 1:
+-            vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
+-            hit = int(get_tp_group().all_reduce(vote).item()) == world_size
++            hit = self._tp_vote_all_hit(hit, embedding.device)
+         if hit:
+             assert cached is not None
+             self.hits += 1
+diff --git a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
+index 037f003..1814414 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
++++ b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
+@@ -652,7 +652,17 @@ class MiniMaxH3AdalnProj(nn.Module):
+         self._weight_stager: PinnedModuleStager | None = None
+         self._host_signature: tuple[Any, ...] | None = None
+         if self._offload_weights and quant_config is not None:
+-            raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
++            is_serialized = bool(
++                getattr(quant_config, "is_checkpoint_int8_serialized", False)
++                or getattr(quant_config, "is_checkpoint_fp8_serialized", False)
++                or getattr(quant_config, "is_checkpoint_quantized", False)
++            )
++            if is_serialized:
++                raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 checkpoint weights")
++            # Keep offloaded AdaLN projections in exact BF16 on CPU under online
++            # quantization (e.g. online INT8): AdaLN is 100% cache-hit after
++            # warmup and Ascend npu_quant_matmul rejects out_features > 65535.
++            quant_config = None
+         self._cache_name = prefix + ".linear"
+         self.expand_ratio = expand_ratio
+         self.modality_num = modality_num
+@@ -696,8 +706,8 @@ class MiniMaxH3AdalnProj(nn.Module):
+     def _prepare_weight_stager(self, device: torch.device) -> None:
+         if not self._offload_weights:
+             return
+-        if device.type != "cuda" or torch.is_grad_enabled() or torch.compiler.is_compiling():
+-            raise RuntimeError("MiniMax H3 AdaLN offload requires eager CUDA inference")
++        if device.type not in {"cuda", "npu"} or torch.is_grad_enabled() or torch.compiler.is_compiling():
++            raise RuntimeError("MiniMax H3 AdaLN offload requires eager CUDA or NPU inference")
+         assert self._adaln_cache is not None
+         if self._adaln_cache._has_forward_hooks(self.linear):
+             raise RuntimeError("MiniMax H3 AdaLN offload does not support projection forward hooks")
+diff --git a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+index 3a05735..db5335d 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
++++ b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+@@ -12,7 +12,7 @@ from __future__ import annotations
+ import math
+ from bisect import bisect_left
+ from collections.abc import Iterable, Mapping
+-from dataclasses import replace
++from dataclasses import dataclass, field, replace
+ from typing import TYPE_CHECKING, Any
+ 
+ import torch
+@@ -70,6 +70,13 @@ if TYPE_CHECKING:
+ logger = init_logger(__name__)
+ 
+ 
++@dataclass(slots=True, eq=False)
++class MiniMaxH3RefinedText:
++    """Full refined text rows owned by one image denoise invocation."""
++
++    rows: torch.Tensor | None = field(default=None, init=False)
++
++
+ # Packed multi-request forwards require the attention backend to actually
+ # consume cu_seqlens as a block-diagonal plan (not a padding-mask rebuild that
+ # spans the full packed row). The pipeline gates on this capability before
+@@ -812,15 +819,29 @@ class MiniMaxH3DiTModel(nn.Module):
+         conflicting_offload = (
+             offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT)
+         ) or getattr(od_config.parallel_config, "use_hsdp", False)
+-        # Limit automatic offload to the validated SM120 deployment. Other
+-        # CUDA architectures keep their resident weights unless opted in.
+-        # Use the worker's current device, not logical device zero.
++        # Default to host staging for the NPU image pipeline (BF16 and online
++        # quantization) and SM120 CUDA. Other pipelines/platforms keep resident
++        # weights unless opted in.
++        is_serialized_quant = quant_config is not None and bool(
++            getattr(quant_config, "is_checkpoint_int8_serialized", False)
++            or getattr(quant_config, "is_checkpoint_fp8_serialized", False)
++            or getattr(quant_config, "is_checkpoint_quantized", False)
++        )
+         default_offload_adaln = (
+             enabled
+-            and current_omni_platform.is_cuda()
+-            and quant_config is None
++            and not is_serialized_quant
+             and not conflicting_offload
+-            and current_omni_platform.get_device_capability(torch.accelerator.current_device_index()) == (12, 0)
++            and (
++                (
++                    quant_config is None
++                    and current_omni_platform.is_cuda()
++                    and current_omni_platform.get_device_capability(torch.accelerator.current_device_index()) == (12, 0)
++                )
++                or (
++                    current_omni_platform.is_npu()
++                    and getattr(od_config, "model_class_name", None) == "MiniMaxH3ImagePipeline"
++                )
++            )
+         )
+         offload_adaln = (
+             cache_config.get("minimax_h3_adaln_offload", default_offload_adaln)
+@@ -830,10 +851,10 @@ class MiniMaxH3DiTModel(nn.Module):
+         if type(offload_adaln) is not bool:
+             raise ValueError("minimax_h3_adaln_offload must be a boolean")
+         if offload_adaln:
+-            if not current_omni_platform.is_cuda():
+-                raise ValueError("MiniMax H3 AdaLN offload requires CUDA")
+-            if quant_config is not None:
+-                raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
++            if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
++                raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
++            if is_serialized_quant:
++                raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 checkpoint weights")
+             if conflicting_offload:
+                 raise ValueError("MiniMax H3 AdaLN offload cannot be combined with DiT offload or HSDP")
+             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
+@@ -934,6 +955,9 @@ class MiniMaxH3DiTModel(nn.Module):
+             prefix="final_layer",
+             adaln_cache=self.adaln_cache,
+         )
++        self._adaln_cache_modules = tuple(
++            (block.adaln_proj._cache_name, block.adaln_proj.linear) for block in self.blocks
++        ) + ((self.final_layer.adaln_proj._cache_name, self.final_layer.adaln_proj.linear),)
+         self._mark_missing_params_required()
+ 
+     def enable_vsa_gates(
+@@ -1244,6 +1268,7 @@ class MiniMaxH3DiTModel(nn.Module):
+         local_span: tuple[int, int],
+         num_requests: int = 1,
+         global_positions: torch.Tensor | None = None,
++        refined_text: MiniMaxH3RefinedText | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Build this rank's packed multimodal embedding rows.
+ 
+@@ -1300,14 +1325,18 @@ class MiniMaxH3DiTModel(nn.Module):
+         else:
+             audio_embed, _ = self.audio_patch_proj(audio_rows)
+ 
+-        text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
+-        text_embed, _ = self.condition_proj(text_rows)
+-        text_embed = self.token_refiner(
+-            text_embed,
+-            cu_seqlens=refiner_cu_seqlens,
+-            max_seqlen=refiner_max_seqlen,
+-            num_requests=num_requests,
+-        )
++        text_embed = None if refined_text is None else refined_text.rows
++        if text_embed is None:
++            text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
++            text_embed, _ = self.condition_proj(text_rows)
++            text_embed = self.token_refiner(
++                text_embed,
++                cu_seqlens=refiner_cu_seqlens,
++                max_seqlen=refiner_max_seqlen,
++                num_requests=num_requests,
++            )
++            if refined_text is not None:
++                refined_text.rows = text_embed
+         if text_local_indices is not None:
+             text_embed = text_embed.index_select(0, text_local_indices)
+ 
+@@ -1316,17 +1345,17 @@ class MiniMaxH3DiTModel(nn.Module):
+             device=device,
+             dtype=_BF16_DTYPE,
+         )
+-        embeddings.index_add_(
++        embeddings.index_copy_(
+             0,
+             text_local_pos,
+             text_embed.to(_BF16_DTYPE)[: text_local_pos.shape[0]],
+         )
+-        embeddings.index_add_(
++        embeddings.index_copy_(
+             0,
+             img_local_pos,
+             video_embed.to(_BF16_DTYPE)[: img_local_pos.shape[0]],
+         )
+-        embeddings.index_add_(
++        embeddings.index_copy_(
+             0,
+             audio_local_pos,
+             audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
+@@ -1363,7 +1392,13 @@ class MiniMaxH3DiTModel(nn.Module):
+             device=device,
+         )
+ 
+-    def forward(self, *, pdd_step: int | None = None, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
++    def forward(
++        self,
++        *,
++        pdd_step: int | None = None,
++        refined_text: MiniMaxH3RefinedText | None = None,
++        **kwargs: Any,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Packed inference forward.
+ 
+         Keyword names follow the checkpoint's serving contract.
+@@ -1503,6 +1538,7 @@ class MiniMaxH3DiTModel(nn.Module):
+             device=device,
+             local_span=local_span,
+             global_positions=(compact_local_positions if compact_reference and local_len != seq_len else None),
++            refined_text=refined_text,
+         )
+ 
+         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
+@@ -1594,7 +1630,11 @@ class MiniMaxH3DiTModel(nn.Module):
+                 num_requests=num_requests,
+             )
+         if getattr(self, "adaln_cache", None) is not None:
+-            self.adaln_cache.prepare(t_emb)
++            adaln_modules = getattr(self, "_adaln_cache_modules", ())
++            if adaln_modules and hasattr(self.adaln_cache, "prepare_batch_vote"):
++                self.adaln_cache.prepare_batch_vote(t_emb, adaln_modules)
++            else:
++                self.adaln_cache.prepare(t_emb)
+ 
+         for block_index, block in enumerate(self.blocks):
+             hidden = block(
