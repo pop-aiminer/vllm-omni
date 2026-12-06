@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Apply, verify, check status of, or revert all 19 Ascend A3 MiniMax-H3-Image
-# optimization patches (pipeline/01..09 + kernels/01..10) against vLLM-Omni (base eb8b991).
+# Apply, verify, check status of, or revert all 21 Ascend A3 MiniMax-H3-Image
+# optimization patches (pipeline/01..10 + kernels/01..11) against vLLM-Omni (base eb8b991).
 #
 # Usage:
 #   bash apply_all_patches.sh [--apply|--check|--status|--revert]
@@ -14,9 +14,9 @@ REPO_DIR="${VLLM_OMNI_DIR:-/vllm-workspace/vllm-omni}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATCH_ROOT="${SCRIPT_DIR}/patches"
 
-# Exact verified application order (19 patches on base commit eb8b991):
+# Exact verified application order (21 patches on base commit eb8b991):
 #   pipeline/01..06 -> kernels/01..06 -> pipeline/07 -> kernels/07..09
-#   -> pipeline/08 -> kernels/10 -> pipeline/09.
+#   -> pipeline/08 -> kernels/10 -> pipeline/09 -> pipeline/10 -> kernels/11.
 # Note: kernels/01b is intentionally omitted because pipeline/03 already adds
 # minimax_h3_publish_denoise_progress() to pipeline_minimax_h3_image.py.
 ALL_PATCHES=(
@@ -39,6 +39,8 @@ ALL_PATCHES=(
   "pipeline/08_npu_async_a2a_rope_and_global_2d.patch"
   "kernels/10_npu_adabsa_r3_global2d_bsnd_layer_schedule.patch"
   "pipeline/09_serving_shm_pil_and_pooled_http_buf.patch"
+  "pipeline/10_npu_fused_qk_rope_wire_and_shm_ring.patch"
+  "kernels/11_npu_fused_triton_qk_norm_rope96_and_bsa_refresh.patch"
 )
 
 ACTION="${1:---apply}"
@@ -67,7 +69,7 @@ case "${ACTION}" in
   --status|status)
     echo "=== Target repo: ${REPO_DIR} ==="
     git -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || true
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all19_status.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all21_status.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     declare -A STATES
@@ -90,19 +92,19 @@ case "${ACTION}" in
   --check|check)
     # Verify full sequential application in an isolated temporary sandbox
     # without mutating REPO_DIR.
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all19_check.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all21_check.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     for rel in "${ALL_PATCHES[@]}"; do
       echo "[CHECK] ${rel}"
       git -C "${TMP_DIR}" apply "${PATCH_ROOT}/${rel}"
     done
-    echo "ALL 19 PATCHES CHECKED CLEANLY."
+    echo "ALL 21 PATCHES CHECKED CLEANLY."
     ;;
 
   --apply|apply)
-    # Idempotency check: if all 19 reverse cleanly in a sandbox, nothing to do.
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all19_idemp.XXXXXX")"
+    # Idempotency check: if all 21 reverse cleanly in a sandbox, nothing to do.
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all21_idemp.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     ALL_ALREADY=1
@@ -113,7 +115,7 @@ case "${ACTION}" in
       fi
     done
     if [[ "${ALL_ALREADY}" == "1" ]]; then
-      echo "ALL 19 PATCHES ALREADY APPLIED."
+      echo "ALL 21 PATCHES ALREADY APPLIED."
       exit 0
     fi
     for rel in "${ALL_PATCHES[@]}"; do
@@ -125,7 +127,7 @@ case "${ACTION}" in
         git -C "${REPO_DIR}" apply "${p}"
       fi
     done
-    echo "ALL 19 PATCHES APPLIED CLEANLY."
+    echo "ALL 21 PATCHES APPLIED CLEANLY."
     ;;
 
   --revert|revert)
@@ -139,7 +141,7 @@ case "${ACTION}" in
         echo "[SKIP NOT APPLIED] ${rel}"
       fi
     done
-    echo "ALL 19 PATCHES REVERTED."
+    echo "ALL 21 PATCHES REVERTED."
     ;;
 
   *)

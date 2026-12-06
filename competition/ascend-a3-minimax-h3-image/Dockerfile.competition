@@ -19,7 +19,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /opt/minimax_h3_opt
 
-# Copy all 19 verified optimization patches (pipeline/01..09 + kernels/01..10) and launcher.
+# Copy all 21 verified optimization patches (pipeline/01..10 + kernels/01..11) and launcher.
 COPY patches/ /opt/minimax_h3_opt/patches/
 COPY apply_all_patches.sh /opt/minimax_h3_opt/apply_all_patches.sh
 COPY start.sh /opt/minimax_h3_opt/start.sh

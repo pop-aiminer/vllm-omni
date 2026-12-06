@@ -1,0 +1,271 @@
+diff --git a/vllm_omni/diffusion/attention/parallel/ulysses_async_qkv_npu.py b/vllm_omni/diffusion/attention/parallel/ulysses_async_qkv_npu.py
+index 82d1a4d..45e4bb5 100644
+--- a/vllm_omni/diffusion/attention/parallel/ulysses_async_qkv_npu.py
++++ b/vllm_omni/diffusion/attention/parallel/ulysses_async_qkv_npu.py
+@@ -19,9 +19,12 @@ or ``VLLM_OMNI_NPU_A2A_ROPE_OVERLAP=2`` (V/Q async on side stream, K sync on com
+ 
+ from __future__ import annotations
+ 
++import os
++
+ import torch
+ import torch.distributed as dist
+ 
++from vllm_omni.diffusion.layers import fused_qk_norm_rope as _fused_qk_rope_mod
+ from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+     _npu_apply_rope_table,
+     _npu_get_expanded_cos_sin,
+@@ -106,24 +109,43 @@ class NPUAsyncQKVAllToAllRunner:
+         with torch.npu.stream(side):
+             work_v = dist.all_to_all_single(self.v_out, self.v_in, group=self.group, async_op=True)
+ 
+-        # 2. Compute Q RMSNorm + RoPE on compute stream while V HCCL runs in parallel.
+-        cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
+-        q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
+-        q_rot = _npu_apply_rope_table(q_norm, rope_table, rotary_dim, cos_sin=cos_sin)
++        fused_single_fn = (
++            getattr(_fused_qk_rope_mod, "npu_fused_rms_norm_rope_single", None)
++            if os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "2").strip() != "0"
++            else None
++        )
+ 
+-        # 3. Stage Q on compute stream and launch async Q All-to-All on side.
+-        self.q_in.copy_(q_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
++        # 2. Compute Q RMSNorm + RoPE (direct-to-wire when kernels/11 is active) while V HCCL runs.
++        if fused_single_fn is not None:
++            q_wire = fused_single_fn(
++                q, q_weight, rope_table, eps, rotary_dim=rotary_dim, out_ulysses=self.q_in
++            )
++            if q_wire is not self.q_in:
++                self.q_in.copy_(q_wire.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
++            cos_sin = None
++        else:
++            cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
++            q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
++            q_rot = _npu_apply_rope_table(q_norm, rope_table, rotary_dim, cos_sin=cos_sin)
++            # 3. Stage Q on compute stream and launch async Q All-to-All on side.
++            self.q_in.copy_(q_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
+         self.ev_q.record(compute)
+         side.wait_event(self.ev_q)
+         with torch.npu.stream(side):
+             work_q = dist.all_to_all_single(self.q_out, self.q_in, group=self.group, async_op=True)
+ 
+-        # 4. Compute K RMSNorm + RoPE on compute stream while Q HCCL runs in parallel.
+-        k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
+-        k_rot = _npu_apply_rope_table(k_norm, rope_table, rotary_dim, cos_sin=cos_sin)
+-
+-        # 5. Stage K and complete all three forward All-to-Alls.
+-        self.k_in.copy_(k_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
++        # 4. Compute K RMSNorm + RoPE (direct-to-wire when kernels/11 is active) while Q HCCL runs.
++        if fused_single_fn is not None:
++            k_wire = fused_single_fn(
++                k, k_weight, rope_table, eps, rotary_dim=rotary_dim, out_ulysses=self.k_in
++            )
++            if k_wire is not self.k_in:
++                self.k_in.copy_(k_wire.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
++        else:
++            k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
++            k_rot = _npu_apply_rope_table(k_norm, rope_table, rotary_dim, cos_sin=cos_sin)
++            # 5. Stage K and complete all three forward All-to-Alls.
++            self.k_in.copy_(k_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
+         if mode == 2:
+             work_v.wait()
+             work_q.wait()
+diff --git a/vllm_omni/distributed/omni_connectors/utils/serialization.py b/vllm_omni/distributed/omni_connectors/utils/serialization.py
+index b36bdc9..591502f 100644
+--- a/vllm_omni/distributed/omni_connectors/utils/serialization.py
++++ b/vllm_omni/distributed/omni_connectors/utils/serialization.py
+@@ -1,8 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import atexit
+ import mmap
+ import os
++import threading
++from collections import OrderedDict
+ from collections.abc import Mapping
+ from dataclasses import asdict, fields, is_dataclass
+ from typing import Any
+@@ -30,6 +33,109 @@ _COMPLETION_OUTPUT_KEYS = frozenset({"index", "text", "token_ids", "finish_reaso
+ # having 'finished' and ('images' or 'final_output_type')
+ _OMNI_REQUEST_OUTPUT_KEYS = frozenset({"finished", "final_output_type"})
+ 
++# Persistent pre-mapped /dev/shm ring for Hop-2 PIL IPC (VLLM_OMNI_SHM_PIL_IPC=2).
++# Default 2 slots so warmup + req 1 pre-fault all PTEs and steady-state requests
++# incur zero shm_open/mmap/page-fault/munmap TLB shootdowns.
++_PIL_SHM_RING_SLOTS = max(2, min(8, int(os.getenv("VLLM_OMNI_SHM_PIL_RING_SLOTS", "2") or "2")))
++_PIL_SHM_RING_MIN_BYTES = 52 * 1024 * 1024
++_PIL_SHM_RING_LOCK = threading.Lock()
++_PIL_SHM_RING_SENDER: list[tuple[Any, int] | None] = [None] * _PIL_SHM_RING_SLOTS
++_PIL_SHM_RING_IDX = 0
++_PIL_SHM_RING_RECV: OrderedDict[str, Any] = OrderedDict()
++_PIL_SHM_RING_RECV_MAX = 16
++
++
++def _cleanup_pil_shm_ring() -> None:
++    with _PIL_SHM_RING_LOCK:
++        for i, entry in enumerate(_PIL_SHM_RING_SENDER):
++            if entry is not None:
++                shm, _ = entry
++                try:
++                    shm.close()
++                except Exception:
++                    pass
++                try:
++                    shm.unlink()
++                except Exception:
++                    pass
++                _PIL_SHM_RING_SENDER[i] = None
++        for shm in _PIL_SHM_RING_RECV.values():
++            try:
++                shm.close()
++            except Exception:
++                pass
++        _PIL_SHM_RING_RECV.clear()
++
++
++def _drop_pil_shm_ring_after_fork() -> None:
++    global _PIL_SHM_RING_IDX
++    for i in range(len(_PIL_SHM_RING_SENDER)):
++        _PIL_SHM_RING_SENDER[i] = None
++    _PIL_SHM_RING_RECV.clear()
++    _PIL_SHM_RING_IDX = 0
++
++
++atexit.register(_cleanup_pil_shm_ring)
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_drop_pil_shm_ring_after_fork)
++
++
++def _acquire_pil_shm_ring_slot(nbytes: int) -> Any:
++    global _PIL_SHM_RING_IDX
++    from multiprocessing import shared_memory
++
++    with _PIL_SHM_RING_LOCK:
++        idx = _PIL_SHM_RING_IDX % _PIL_SHM_RING_SLOTS
++        _PIL_SHM_RING_IDX += 1
++        entry = _PIL_SHM_RING_SENDER[idx]
++        if entry is not None and entry[1] >= nbytes:
++            return entry[0]
++        if entry is not None:
++            old_shm, _ = entry
++            try:
++                old_shm.close()
++            except Exception:
++                pass
++            try:
++                old_shm.unlink()
++            except Exception:
++                pass
++            _PIL_SHM_RING_SENDER[idx] = None
++        cap = max(nbytes, _PIL_SHM_RING_MIN_BYTES)
++        shm = shared_memory.SharedMemory(create=True, size=cap)
++        _PIL_SHM_RING_SENDER[idx] = (shm, cap)
++        return shm
++
++
++def _open_pil_shm_ring_recv(name: str) -> Any:
++    from multiprocessing import resource_tracker, shared_memory
++
++    with _PIL_SHM_RING_LOCK:
++        shm = _PIL_SHM_RING_RECV.get(name)
++        if shm is not None:
++            _PIL_SHM_RING_RECV.move_to_end(name)
++            return shm
++        shm = shared_memory.SharedMemory(name=name)
++        try:
++            resource_tracker.unregister(shm._name, "shared_memory")
++        except Exception:
++            pass
++        if hasattr(mmap, "MADV_WILLNEED"):
++            try:
++                shm_mmap = getattr(shm, "_mmap", None)
++                if shm_mmap is not None:
++                    shm_mmap.madvise(mmap.MADV_WILLNEED)
++            except Exception:
++                pass
++        _PIL_SHM_RING_RECV[name] = shm
++        while len(_PIL_SHM_RING_RECV) > _PIL_SHM_RING_RECV_MAX:
++            _, evicted = _PIL_SHM_RING_RECV.popitem(last=False)
++            try:
++                evicted.close()
++            except Exception:
++                pass
++        return shm
++
+ 
+ class OmniMsgpackEncoder:
+     """
+@@ -123,12 +229,26 @@ class OmniMsgpackEncoder:
+         arr = np.asarray(img, dtype=np.uint8)
+         if not arr.flags.c_contiguous:
+             arr = np.ascontiguousarray(arr)
+-        if (
+-            arr.nbytes >= 4_000_000
+-            and os.getenv("VLLM_OMNI_SHM_PIL_IPC", "0") == "1"
+-            and os.path.isdir("/dev/shm")
+-        ):
++        shm_mode = os.getenv("VLLM_OMNI_SHM_PIL_IPC", "0").strip().lower()
++        if arr.nbytes >= 4_000_000 and shm_mode in ("1", "2", "ring") and os.path.isdir("/dev/shm"):
+             try:
++                if shm_mode in ("2", "ring"):
++                    shm = _acquire_pil_shm_ring_slot(int(arr.nbytes))
++                    shm_view = np.ndarray(arr.shape, dtype=np.uint8, buffer=shm.buf[: arr.nbytes])
++                    np.copyto(shm_view, arr)
++                    del shm_view
++                    return {
++                        _PIL_IMAGE_MARKER: True,
++                        "mode": img.mode,
++                        "shape": list(arr.shape),
++                        "shm_handle": {
++                            "name": shm.name,
++                            "shape": list(arr.shape),
++                            "numpy_dtype": "uint8",
++                            "nbytes": int(arr.nbytes),
++                            "persistent_ring": True,
++                        },
++                    }
+                 from multiprocessing import shared_memory
+ 
+                 shm = shared_memory.SharedMemory(create=True, size=arr.nbytes)
+@@ -343,19 +463,27 @@ class OmniMsgpackDecoder:
+         shape = obj["shape"]
+         shm_handle = obj.get("shm_handle")
+         if shm_handle is not None:
+-            from vllm_omni.diffusion.ipc import _array_from_shm
++            if shm_handle.get("persistent_ring"):
++                shm = _open_pil_shm_ring_recv(shm_handle["name"])
++                arr = np.ndarray(
++                    shm_handle["shape"],
++                    dtype=np.uint8,
++                    buffer=shm.buf[: shm_handle["nbytes"]],
++                )
++            else:
++                from vllm_omni.diffusion.ipc import _array_from_shm
+ 
+-            arr = _array_from_shm(shm_handle)
+-            # Pre-populate PTEs in one syscall before multi-threaded PNG encoding
+-            # to avoid 16-thread minor page-fault contention on mmap_lock.
+-            if hasattr(mmap, "MADV_WILLNEED"):
+-                try:
+-                    shm = getattr(getattr(arr, "base", None), "shm", None)
+-                    shm_mmap = getattr(shm, "_mmap", None)
+-                    if shm_mmap is not None:
+-                        shm_mmap.madvise(mmap.MADV_WILLNEED)
+-                except Exception:
+-                    pass
++                arr = _array_from_shm(shm_handle)
++                # Pre-populate PTEs in one syscall before multi-threaded PNG encoding
++                # to avoid 16-thread minor page-fault contention on mmap_lock.
++                if hasattr(mmap, "MADV_WILLNEED"):
++                    try:
++                        shm = getattr(getattr(arr, "base", None), "shm", None)
++                        shm_mmap = getattr(shm, "_mmap", None)
++                        if shm_mmap is not None:
++                            shm_mmap.madvise(mmap.MADV_WILLNEED)
++                    except Exception:
++                        pass
+         else:
+             data = obj["data"]
+             arr = np.frombuffer(data, dtype=np.uint8).reshape(shape)
