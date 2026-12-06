@@ -677,7 +677,17 @@ class MiniMaxH3AdalnProj(nn.Module):
         self._weight_stager: PinnedModuleStager | None = None
         self._host_signature: tuple[Any, ...] | None = None
         if self._offload_weights and quant_config is not None:
-            raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
+            is_serialized = bool(
+                getattr(quant_config, "is_checkpoint_int8_serialized", False)
+                or getattr(quant_config, "is_checkpoint_fp8_serialized", False)
+                or getattr(quant_config, "is_checkpoint_quantized", False)
+            )
+            if is_serialized:
+                raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 checkpoint weights")
+            # Keep offloaded AdaLN projections in exact BF16 on CPU under online
+            # quantization (e.g. online INT8): AdaLN is 100% cache-hit after
+            # warmup and Ascend npu_quant_matmul rejects out_features > 65535.
+            quant_config = None
         self._cache_name = prefix + ".linear"
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
@@ -844,6 +854,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         vdn_window: VDNLayout | None = None,
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
+        step_cache: Any = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -861,55 +872,77 @@ class MiniMaxH3DiTBlock(nn.Module):
             gate_mlp,
         ) = self.adaln_proj(t_emb)
 
-        if pending_gate is None:
-            residual = x
-            h = rms_norm_indexed_scale_shift(
-                x,
-                self.norm1.weight,
-                shift_msa,
-                scale_msa,
-                combined_indices,
-                self.norm1.variance_epsilon,
-            )
+        reuse_attn = False
+        reuse_ffn = False
+        if step_cache is not None:
+            reuse_attn = step_cache.should_reuse_attn(self.layer_index)
+            reuse_ffn = step_cache.should_reuse_ffn(self.layer_index)
+
+        if reuse_attn:
+            if pending_gate is not None:
+                residual = indexed_gate(x, pending_gate[0], pending_gate[1], combined_indices)
+            else:
+                residual = x
+            h = step_cache.get_attn(self.layer_index)
         else:
-            residual, h = indexed_gate_rms_norm_scale_shift(
-                x,
-                pending_gate[0],
-                pending_gate[1],
-                self.norm1.weight,
-                shift_msa,
-                scale_msa,
-                combined_indices,
-                self.norm1.variance_epsilon,
+            if pending_gate is None:
+                residual = x
+                h = rms_norm_indexed_scale_shift(
+                    x,
+                    self.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    self.norm1.variance_epsilon,
+                )
+            else:
+                residual, h = indexed_gate_rms_norm_scale_shift(
+                    x,
+                    pending_gate[0],
+                    pending_gate[1],
+                    self.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    self.norm1.variance_epsilon,
+                )
+            h = self.attn(
+                h,
+                rope_table=rope_table,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                packed_total=packed_total,
+                num_requests=num_requests,
+                sp_seq_lens=sp_seq_lens,
+                video_layout=video_layout,
+                vsa_prefix_segments=vsa_prefix_segments,
+                reference_kv_state=reference_kv_state,
+                reference_kv_layer_index=self.layer_index,
+                reference_kv_compact=reference_kv_compact,
+                reference_isolation=reference_isolation,
+                vdn_window=vdn_window,
             )
-        h = self.attn(
-            h,
-            rope_table=rope_table,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            packed_total=packed_total,
-            num_requests=num_requests,
-            sp_seq_lens=sp_seq_lens,
-            video_layout=video_layout,
-            vsa_prefix_segments=vsa_prefix_segments,
-            reference_kv_state=reference_kv_state,
-            reference_kv_layer_index=self.layer_index,
-            reference_kv_compact=reference_kv_compact,
-            reference_isolation=reference_isolation,
-            vdn_window=vdn_window,
-        )
-        x, h = indexed_gate_rms_norm_scale_shift(
-            residual,
-            gate_msa,
-            h,
-            self.norm2.weight,
-            shift_mlp,
-            scale_mlp,
-            combined_indices,
-            self.norm2.variance_epsilon,
-        )
-        residual = x
-        h = self.mlp(h)
+            if step_cache is not None and step_cache.should_record_attn(self.layer_index):
+                step_cache.put_attn(self.layer_index, h)
+
+        if reuse_ffn:
+            residual = indexed_gate(residual, gate_msa, h, combined_indices)
+            h = step_cache.get_ffn(self.layer_index)
+        else:
+            x, h = indexed_gate_rms_norm_scale_shift(
+                residual,
+                gate_msa,
+                h,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.variance_epsilon,
+            )
+            residual = x
+            h = self.mlp(h)
+            if step_cache is not None and step_cache.should_record_ffn(self.layer_index):
+                step_cache.put_ffn(self.layer_index, h)
         if defer_gate:
             return residual, (gate_mlp, h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)

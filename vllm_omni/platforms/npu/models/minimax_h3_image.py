@@ -26,7 +26,7 @@ logger = init_logger(__name__)
 
 @contextmanager
 def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: bool) -> Iterator[None]:
-    """Restore effective process settings after forward, including setup failures.
+    """Restore effective process settings after execution, including failures.
 
     TorchNPU's internal-format property is write-only. Its native option getter
     returns an empty value for the default (enabled). JIT's public getter resolves
@@ -48,7 +48,7 @@ def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile:
 
 
 def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
-    """Validate H3 graph admission and install forward-scoped runtime controls.
+    """Validate H3 graph admission and install VAE-scoped NPU graph execution.
 
     Implicit graphs fall back to the native VAE when the runtime is incompatible;
     explicit graph enablement fails before model or process state is modified.
@@ -59,19 +59,25 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     if not isinstance(model, MiniMaxH3ImagePipeline):
         return
     additional = od_config.additional_config or {}
-    deterministic = additional.get("npu_deterministic", True)
+    deterministic = additional.get("npu_deterministic", False)
     if type(deterministic) is not bool:
         raise ValueError("npu_deterministic must be a bool")
-    enabled = additional.get("npu_vae_tile_graph", True)
-    if type(enabled) is not bool:
+    explicit_graph = additional.get("npu_vae_tile_graph", None)
+    if explicit_graph is not None and type(explicit_graph) is not bool:
         raise ValueError("npu_vae_tile_graph must be a bool")
+    enabled = True if explicit_graph is None else explicit_graph
+    scoped_runtime = additional.get("npu_vae_graph_scoped_runtime", True)
+    if type(scoped_runtime) is not bool:
+        raise ValueError("npu_vae_graph_scoped_runtime must be a bool")
     disable_internal_format = additional.get("npu_disable_internal_format", False)
     if type(disable_internal_format) is not bool:
         raise ValueError("npu_disable_internal_format must be a bool")
     disable_jit_compile = additional.get("npu_disable_jit_compile", False)
     if type(disable_jit_compile) is not bool:
         raise ValueError("npu_disable_jit_compile must be a bool")
-    enabled = enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
+    # Explicit npu_vae_tile_graph=true allows NPU VAE tile graphs even when
+    # --enforce-eager is passed to keep the DiT eager.
+    enabled = enabled and (explicit_graph is True or not od_config.enforce_eager) and od_config.enable_cuda_graph_decode
     if enabled:
         reason = None
         if os.environ.get("TASK_QUEUE_ENABLE") == "2":
@@ -81,7 +87,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         elif not NPUExactGraphRunner.is_supported():
             reason = "missing NPUGraph support"
         if reason is not None:
-            if additional.get("npu_vae_tile_graph") is True:
+            if explicit_graph is True:
                 raise ValueError(f"npu_vae_tile_graph cannot be enabled: {reason}; or set npu_vae_tile_graph=false")
             logger.warning("MiniMax H3 image VAE graphs disabled: %s. Using native VAE execution.", reason)
             enabled = False
@@ -100,17 +106,16 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             raise ValueError("Batched VAE encoder currently requires reduced precision")
         if type(stream_count) is not int or not 1 <= stream_count <= 8:
             raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
-        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
-            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
+        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32, 64):
+            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, 32, or 64")
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
-    if deterministic or enabled or disable_internal_format or disable_jit_compile:
+    whole_forward_runtime = (enabled and not scoped_runtime) or disable_internal_format or disable_jit_compile
+    if deterministic or whole_forward_runtime:
         original_forward = model.forward
 
         def runtime_forward(module: nn.Module, request: DiffusionRequestBatch) -> DiffusionOutput:
-            # Inline engines share the caller's process. Setup never changes
-            # global settings, and forward restores them even on exceptions.
             with ExitStack() as restore:
                 if deterministic:
                     previous = torch.are_deterministic_algorithms_enabled()
@@ -118,8 +123,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
                 with _npu_runtime_settings(
-                    disable_internal_format=enabled or disable_internal_format,
-                    disable_jit_compile=enabled or disable_jit_compile,
+                    disable_internal_format=(enabled and not scoped_runtime) or disable_internal_format,
+                    disable_jit_compile=(enabled and not scoped_runtime) or disable_jit_compile,
                 ):
                     return original_forward(request)
 
@@ -148,8 +153,6 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 encoder_runner = NPUExactGraphRunner(max_graphs=8, component_name="MiniMax H3 image VAE encoder")
                 encoder_signature = signature
             assert encoder_runner is not None
-            # Weight casts must be graph-owned, not borrowed from an autocast
-            # cache whose lifetime ends when this call returns.
             with torch.autocast(device_type="npu", dtype=encoder_dtype, cache_enabled=False):
                 return encoder_runner.run("encode", (pixels,), (), lambda value: (original_encode(value),))[0]
 
@@ -167,6 +170,16 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if encoder_batch > 1:
             setattr(encode_moments, "map", map_encode_tiles)
         vae._encode_moments = MethodType(encode_moments, vae)
+
+        if scoped_runtime:
+            original_encode_image = vae.encode_image_latent
+
+            def scoped_encode_image_latent(module, *args, **kwargs):
+                with _npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+                    return original_encode_image(*args, **kwargs)
+
+            vae.encode_image_latent = MethodType(scoped_encode_image_latent, vae)
+
     original_tile = vae._decode_tile
     original_prepare = vae.prepare_decoder_weights
     runner = None
@@ -229,17 +242,26 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         setattr(decode_tile, "map", map_tiles)
     vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
+    if scoped_runtime:
+        original_decode_latent = vae.decode_latent
+
+        def scoped_decode_latent(module, *args, **kwargs):
+            with _npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+                return original_decode_latent(*args, **kwargs)
+
+        vae.decode_latent = MethodType(scoped_decode_latent, vae)
     vae._h3_npu_tile_graph_installed = True
+    logger.info(
+        "MiniMax H3 image VAE NPU graphs installed (batch=%d, streams=%d, scoped_runtime=%s, deterministic=%s)",
+        batch_size,
+        stream_count,
+        scoped_runtime,
+        deterministic,
+    )
 
 
 class _NPUTileGraphs:
-    """NPU graphs of ``fn`` per tile input shape, replayed on parallel streams.
-
-    Each graph replays ``fn``'s eager single-tile kernels. One tile leaves most
-    of the NPU idle, so ``map`` spreads tiles round-robin over ``replicas``
-    independent graphs (own buffers and stream); every tile still runs the
-    same kernels, so the outputs are unchanged.
-    """
+    """NPU graphs of ``fn`` per tile input shape, replayed on parallel streams."""
 
     max_shapes = 4
     replicas = 4
@@ -255,12 +277,10 @@ class _NPUTileGraphs:
         stream = torch.npu.Stream(device=z.device)
         stream.wait_stream(torch.npu.current_stream(z.device))
         with torch.npu.stream(stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
-            # Warm up outside the graph (lazy allocations, kernel selection).
             for _ in range(2):
                 self.fn(static_in)
         torch.npu.current_stream(z.device).wait_stream(stream)
         graph = torch.npu.NPUGraph()
-        # Each replica owns its capture stream, workspace and static buffers.
         with torch.npu.graph(graph, stream=stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
             static_out = self.fn(static_in)
         return graph, static_in, static_out, stream
@@ -300,11 +320,9 @@ class _NPUTileGraphs:
         for index, tile in enumerate(tiles):
             graph, static_in, static_out, stream = entries[index % len(entries)]
             with torch.npu.stream(stream):
-                # Stage input and clone output before this replica is reused.
                 static_in.copy_(tile)
                 graph.replay()
                 output = static_out.clone()
-            # The consumer stream reads the output after the replica's stream.
             output.record_stream(current)
             outputs.append(output)
         for *_, stream in entries:

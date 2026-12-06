@@ -279,11 +279,12 @@ def _tensor_to_shm(
     if bf16_view:
         tensor = tensor.view(torch.uint16)
     handle = _array_to_shm(tensor.numpy())
+    handle["borrow_on_unpack"] = True
     handle.update(
         {
-            # The plain path is always copied out and unlinked on unpack, even
-            # when enable_registered_shm is set, so /dev/shm holds the payload
-            # only in flight. Only the CUDA-registered path above borrows.
+            # Borrow on unpack via _SharedMemoryLease and unlink the /dev/shm
+            # name immediately so large image/video payloads avoid an extra
+            # 48+ MiB host copy on the receiver.
             "__tensor_shm__": True,
             "torch_dtype": str(original_dtype),
             "torch_dtype_view": bf16_view,

@@ -136,6 +136,7 @@ from vllm_omni.entrypoints.openai.errors import (
 )
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
+    build_image_json_body,
     encode_image_base64_with_compression,
     encode_image_with_compression,
     parse_size,
@@ -2438,6 +2439,63 @@ def _build_image_generation_response(
     return ImageGenerationResponse(**response_kwargs)
 
 
+def _build_image_generation_http_response(
+    *,
+    images: list[Image.Image],
+    request: ImageGenerationRequest,
+    stage_durations: Any,
+    peak_memory_mb: Any,
+    response_metrics: Any = None,
+) -> Response | ImageGenerationResponse | StreamingResponse:
+    """Build and serialize an image generation response without extra 64 MiB copies."""
+    if request.response_format == ResponseFormat.FILE or not images:
+        return _image_json_response(
+            _build_image_generation_response(
+                images=images,
+                request=request,
+                stage_durations=stage_durations,
+                peak_memory_mb=peak_memory_mb,
+                response_metrics=response_metrics,
+            )
+        )
+    try:
+        import orjson
+    except ImportError:
+        return _build_image_generation_response(
+            images=images,
+            request=request,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+            response_metrics=response_metrics,
+        )
+
+    output_format = _choose_output_format(request.output_format or "png", None)
+    nonce = random_uuid()
+    placeholders = [f"__VLLM_OMNI_B64_SLOT_{idx}_{nonce}__" for idx in range(len(images))]
+    response_kwargs: dict[str, Any] = {
+        "created": int(time.time()),
+        "data": [ImageData(b64_json=token, revised_prompt=None) for token in placeholders],
+        "output_format": output_format,
+        "metrics": _build_image_response_metrics(
+            response_metrics=response_metrics,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+        ),
+    }
+    size = _generated_size_str(images, request.size)
+    if size is not None:
+        response_kwargs["size"] = size
+    template = orjson.dumps(ImageGenerationResponse(**response_kwargs).model_dump(mode="json"))
+    body = build_image_json_body(
+        template,
+        [token.encode("ascii") for token in placeholders],
+        images,
+        output_format=output_format,
+        output_compression=request.output_compression,
+    )
+    return Response(content=body, media_type="application/json")
+
+
 @router.post(
     "/v1/images/generations",
     dependencies=[Depends(validate_json_request)],
@@ -2660,8 +2718,10 @@ async def generate_images(
         stage_durations = getattr(result, "stage_durations", None)
         peak_memory_mb = getattr(result, "peak_memory_mb", None)
         response_metrics = getattr(result, "metrics", None) if request.return_stage_metrics else None
-        return _image_json_response(
-            _build_image_generation_response(
+        # Offload CPU-heavy PNG + base64 + JSON response encoding off the event
+        # loop so concurrent requests keep feeding the diffusion workers.
+        return await asyncio.to_thread(
+            lambda: _build_image_generation_http_response(
                 images=images,
                 request=request,
                 stage_durations=stage_durations,

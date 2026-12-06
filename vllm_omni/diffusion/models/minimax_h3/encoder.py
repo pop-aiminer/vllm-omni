@@ -1194,8 +1194,12 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
-        self.vision.to(dtype=dtype)
+        # Keep the ~1.2 GiB Qwen3-VL vision tower on CPU at init; T2I requests
+        # never invoke vision, saving ~1.2 GiB HBM per rank. Edit requests move
+        # it on demand inside _encode().
+        with torch.device("cpu"):
+            self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+            self.vision.to(dtype=dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,
             config.text_config,
@@ -1316,7 +1320,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 self._omni_non_block_stager = stager
             stager.load()
             return
-        self.vision.to(self.device_target)
         self.text_model.to(self.device_target)
 
     def offload_to_cpu(self) -> None:
@@ -1384,6 +1387,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         deepstack_video_embeds: list[torch.Tensor] | None = None
 
         if pixel_values is not None:
+            if not getattr(self, "_omni_layerwise_enabled", False) and next(self.vision.parameters()).device != device:
+                self.vision.to(device)
             image_embeds, deepstack_image_embeds = self.vision(
                 pixel_values.to(device, torch.bfloat16),
                 image_grid_thw.to(device, torch.long),
@@ -1392,6 +1397,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             image_mask, _ = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, image_features=image_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         if pixel_values_videos is not None:
+            if not getattr(self, "_omni_layerwise_enabled", False) and next(self.vision.parameters()).device != device:
+                self.vision.to(device)
             video_embeds, deepstack_video_embeds = self.vision(
                 pixel_values_videos.to(device, torch.bfloat16),
                 video_grid_thw.to(device, torch.long),
@@ -1498,7 +1505,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise ValueError("pixel_values and image_grid_thw must be provided together")
         if (pixel_values_videos is None) != (video_grid_thw is None):
             raise ValueError("pixel_values_videos and video_grid_thw must be provided together")
-        if next(self.parameters()).device.type != self.device_target.type:
+        if next(self.text_model.parameters()).device.type != self.device_target.type:
             raise RuntimeError("call load_to_device() before encode_ids()")
 
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()

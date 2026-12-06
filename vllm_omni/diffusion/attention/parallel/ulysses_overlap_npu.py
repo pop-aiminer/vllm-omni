@@ -48,10 +48,12 @@ class NPUOverlapUlysses:
         self.rank = dist.get_rank(group)
         self.device = torch.device(device)
         self.stream = torch.npu.Stream(device=self.device)
+        self.ev_fwd_in: list[torch.npu.Event] = []
         self.ev_attn: list[torch.npu.Event] = []
         self.layout: tuple | None = None
         self.fwd_in: list[torch.Tensor] = []
         self.fwd_out: list[torch.Tensor] = []
+        self.rev_in: list[torch.Tensor] = []
         self.rev_staging: list[torch.Tensor] = []
         self.output: torch.Tensor | None = None
 
@@ -75,10 +77,18 @@ class NPUOverlapUlysses:
             torch.empty((3, n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
         ]
         # Reverse wire layout: [chunk] [source rank, local seq, batch, chunk heads, D].
+        # Keep static rev_in staging buffers so attn outputs are copied on compute
+        # stream rather than passed across streams (prevents cross-stream UAF and
+        # multi-stream allocator zombie-HBM pinning across 50 DiT layers).
+        self.rev_in = [
+            torch.empty((n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
+        ]
         self.rev_staging = [
             torch.empty((n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
         ]
         self.output = torch.empty((1, seq_local, heads, head_dim), dtype=dtype, device=self.device)
+        while len(self.ev_fwd_in) < chunks:
+            self.ev_fwd_in.append(torch.npu.Event())
         while len(self.ev_attn) < chunks:
             self.ev_attn.append(torch.npu.Event())
         self.layout = layout
@@ -106,28 +116,31 @@ class NPUOverlapUlysses:
 
         compute = torch.npu.current_stream(self.device)
         side = self.stream
-        # The inputs were produced on the compute stream; everything queued there also covers the
-        # previous call's reads of our staging buffers.
+        # Order side behind compute so previous call's reads of static buffers have finished.
         side.wait_stream(compute)
 
-        # Forward: every chunk's head slice is permuted and submitted; the next chunk's collective is
-        # already on the side stream while the host waits for this one.
+        # Forward: copy caller Q/K/V chunks into static runner-owned fwd_in on compute
+        # stream (zero cross-stream reads of dynamic QKV projections, zero record_stream),
+        # then issue async HCCL all_to_all_single on side stream after ev_fwd_in[c].
+        src = (query, key, value)
         fwd_works: list[list] = []
-        with torch.npu.stream(side):
-            for c in range(k):
-                src = (query, key, value)
-                works = []
-                for t in range(3):
-                    # [1, s, H, D] -> this chunk's [dest rank, s, 1, hc, D] block.
-                    self.fwd_in[c][t].copy_(
-                        src[t].view(1, s, n, hpr, d)[:, :, :, c * hc : (c + 1) * hc, :].permute(2, 1, 0, 3, 4)
-                    )
-                    works.append(
-                        dist.all_to_all_single(self.fwd_out[c][t], self.fwd_in[c][t], group=self.group, async_op=True)
-                    )
+        for c in range(k):
+            for t in range(3):
+                # [1, s, H, D] -> this chunk's [dest rank, s, 1, hc, D] block.
+                self.fwd_in[c][t].copy_(
+                    src[t].view(1, s, n, hpr, d)[:, :, :, c * hc : (c + 1) * hc, :].permute(2, 1, 0, 3, 4)
+                )
+            self.ev_fwd_in[c].record(compute)
+            side.wait_event(self.ev_fwd_in[c])
+            with torch.npu.stream(side):
+                works = [
+                    dist.all_to_all_single(self.fwd_out[c][t], self.fwd_in[c][t], group=self.group, async_op=True)
+                    for t in range(3)
+                ]
                 fwd_works.append(works)
 
-        # Attention chunk c waits only for its own exchange; its output exchange is submitted right after.
+        # Attention chunk c waits only for its own exchange; its output is staged into
+        # static rev_in[c] on compute stream so HCCL never touches dynamic attn buffers.
         rev_works: list = []
         head_blocks = self.output.view(1, s, n, hpr, d)
         for c in range(k):
@@ -140,13 +153,12 @@ class NPUOverlapUlysses:
             )
             if out.stride(-1) != 1 or out.stride(-2) != d or out.stride(1) != hc * d:
                 out = out.contiguous()
+            self.rev_in[c].copy_(out.view(n, s, 1, hc, d))
             self.ev_attn[c].record(compute)
             side.wait_event(self.ev_attn[c])
             with torch.npu.stream(side):
                 rev_works.append(
-                    dist.all_to_all_single(
-                        self.rev_staging[c], out.view(n, s, 1, hc, d), group=self.group, async_op=True
-                    )
+                    dist.all_to_all_single(self.rev_staging[c], self.rev_in[c], group=self.group, async_op=True)
                 )
 
         # Chunk c gathers the same head slice from every rank into this rank's rows.

@@ -876,16 +876,23 @@ class MiniMaxH3DiTModel(nn.Module):
             or (offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT))
             or getattr(od_config.parallel_config, "use_hsdp", False)
         )
-        # Default to host staging for the NPU image pipeline and SM120 CUDA.
-        # Other pipelines/platforms keep resident weights unless opted in.
+        # Default to host staging for the NPU image pipeline (BF16 and online
+        # quantization) and SM120 CUDA. Other pipelines/platforms keep resident
+        # weights unless opted in.
         # Use the worker's current device, not logical device zero.
+        is_serialized_quant = quant_config is not None and bool(
+            getattr(quant_config, "is_checkpoint_int8_serialized", False)
+            or getattr(quant_config, "is_checkpoint_fp8_serialized", False)
+            or getattr(quant_config, "is_checkpoint_quantized", False)
+        )
         default_offload_adaln = (
             enabled
-            and quant_config is None
+            and not is_serialized_quant
             and not conflicting_offload
             and (
                 (
-                    current_omni_platform.is_cuda()
+                    quant_config is None
+                    and current_omni_platform.is_cuda()
                     and current_omni_platform.get_device_capability(torch.accelerator.current_device_index()) == (12, 0)
                 )
                 or (
@@ -904,8 +911,8 @@ class MiniMaxH3DiTModel(nn.Module):
         if offload_adaln:
             if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
-            if quant_config is not None:
-                raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
+            if is_serialized_quant or (quant_config is not None and not current_omni_platform.is_npu()):
+                raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 checkpoint weights")
             parallel = od_config.parallel_config
             hwr_mode = getattr(od_config, "host_weight_runtime_mode", "disabled")
             compatible_dlo = (
@@ -1028,6 +1035,9 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="final_layer",
             adaln_cache=self.adaln_cache,
         )
+        self._adaln_cache_modules = tuple(
+            (block.adaln_proj._cache_name, block.adaln_proj.linear) for block in self.blocks
+        ) + ((self.final_layer.adaln_proj._cache_name, self.final_layer.adaln_proj.linear),)
         self._mark_missing_params_required()
 
     def enable_vsa_gates(
@@ -1281,6 +1291,30 @@ class MiniMaxH3DiTModel(nn.Module):
             )
             default_weight_loader(params["rope.inv_freq"], rope)
             loaded.add("rope.inv_freq")
+        import os as _os
+
+        if _os.getenv("VLLM_OMNI_NPU_BF16_NZ", "0") == "1":
+            from vllm_omni.platforms import current_omni_platform
+
+            if current_omni_platform.is_npu():
+                import torch_npu
+                from vllm.model_executor.layers.linear import LinearBase
+
+                if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable":
+                    converted = 0
+                    for module in self.modules():
+                        weight = getattr(module, "weight", None)
+                        if (
+                            isinstance(module, LinearBase)
+                            and weight is not None
+                            and weight.device.type == "npu"
+                            and weight.dtype == torch.bfloat16
+                            and weight.ndim == 2
+                        ):
+                            weight.data = torch_npu.npu_format_cast(weight.data, 29)
+                            converted += 1
+                    if converted:
+                        logger.info("MiniMax-H3 NZ weights: converted %d resident BF16 linear weights", converted)
         return loaded
 
     @staticmethod
@@ -1495,6 +1529,7 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         pdd_step: int | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
+        step_cache: Any = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -1790,12 +1825,41 @@ class MiniMaxH3DiTModel(nn.Module):
                 num_requests=num_requests,
             )
         if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb)
+            adaln_modules = getattr(self, "_adaln_cache_modules", ())
+            if adaln_modules and hasattr(self.adaln_cache, "prepare_batch_vote"):
+                self.adaln_cache.prepare_batch_vote(t_emb, adaln_modules)
+            else:
+                self.adaln_cache.prepare(t_emb)
 
-        last_block = len(self.blocks) - 1
-        handover = {}
-        for block_index, block in enumerate(self.blocks):
-            defer_gate = block_index < last_block and block_index not in hints
+        import os as _os
+
+        fuse_boundaries = _os.getenv("VLLM_OMNI_H3_BLOCK_BOUNDARY_FUSE", "1") != "0"
+        active_cache = step_cache if (step_cache is not None and not hints) else None
+        num_blocks = len(self.blocks)
+        last_block = num_blocks - 1
+        if active_cache is not None:
+            active_cache.begin_step(pdd_step)
+            flush_blocks = active_cache.boundary_flush_blocks(last_block)
+        else:
+            flush_blocks = ()
+        handover: dict[str, Any] = {}
+        block_index = 0
+        while block_index < num_blocks:
+            if active_cache is not None:
+                skip_end = active_cache.try_reuse_block_range(block_index, hidden)
+                if skip_end is not None:
+                    hidden = active_cache.apply_block_range_delta(block_index, skip_end, hidden)
+                    handover = {}
+                    block_index = skip_end
+                    continue
+                active_cache.maybe_record_range_entry(block_index, hidden)
+            block = self.blocks[block_index]
+            defer_gate = (
+                fuse_boundaries
+                and block_index < last_block
+                and block_index not in hints
+                and block_index not in flush_blocks
+            )
             hidden = block(
                 hidden,
                 t_emb=t_emb,
@@ -1813,6 +1877,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 vdn_window=vdn_window,
                 **handover,
                 **({"defer_gate": True} if defer_gate else {}),
+                **({"step_cache": active_cache} if active_cache is not None else {}),
             )
             handover = {}
             if defer_gate:
@@ -1820,6 +1885,9 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+            if active_cache is not None:
+                active_cache.maybe_record_range_exit(block_index, hidden)
+            block_index += 1
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (

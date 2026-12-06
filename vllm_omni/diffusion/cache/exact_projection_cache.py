@@ -45,6 +45,8 @@ class ExactProjectionCache:
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: str | None = None
+        self._batch_all_hit_key: str | None = None
+        self._batch_all_hit_modules: frozenset[str] = frozenset()
         self.hits = self.misses = 0
 
     def clear(self) -> None:
@@ -52,14 +54,68 @@ class ExactProjectionCache:
         self._bytes = 0
         self._input = None
         self._key = None
+        self._batch_all_hit_key = None
+        self._batch_all_hit_modules = frozenset()
 
     def prepare(self, embedding: torch.Tensor) -> None:
         self._input = None
         self._key = None
+        self._batch_all_hit_key = None
+        self._batch_all_hit_modules = frozenset()
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = tensor_digest(embedding)
         self._input = weakref.ref(embedding)
+
+    @staticmethod
+    def _tp_vote_all_hit(hit: bool, device: torch.device) -> bool:
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size <= 1:
+            return hit
+        tp_group = get_tp_group()
+        cpu_group = getattr(tp_group, "cpu_group", None)
+        if cpu_group is not None and torch.distributed.is_initialized():
+            vote_cpu = torch.tensor([int(hit)], dtype=torch.int32)
+            torch.distributed.all_reduce(vote_cpu, group=cpu_group)
+            return int(vote_cpu.item()) == world_size
+        vote = torch.tensor([int(hit)], device=device, dtype=torch.int32)
+        return int(tp_group.all_reduce(vote).item()) == world_size
+
+    @torch.compiler.disable
+    def prepare_batch_vote(
+        self,
+        embedding: torch.Tensor,
+        named_modules: tuple[tuple[str, nn.Module], ...],
+    ) -> None:
+        """Prepare cache key and perform one collective hit-vote for all modules.
+
+        Under TP>1, voting once per step over the CPU gloo group eliminates
+        per-layer device all-reduce and stream synchronizations (e.g. 51 syncs
+        per denoising step on MiniMax-H3).
+        """
+        self.prepare(embedding)
+        if self._key is None or not named_modules:
+            return
+        settings = self._numerical_settings(embedding.device.type)
+        all_local_hit = True
+        for name, module in named_modules:
+            cached = self._entries.get((self._key, name, settings))
+            if cached is None or self._has_forward_hooks(module):
+                all_local_hit = False
+                break
+            try:
+                sig = self._signature(module)
+            except RuntimeError:
+                all_local_hit = False
+                break
+            if cached[0] != sig:
+                all_local_hit = False
+                break
+        if self._tp_vote_all_hit(all_local_hit, embedding.device):
+            self._batch_all_hit_key = self._key
+            self._batch_all_hit_modules = frozenset(name for name, _ in named_modules)
 
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
@@ -117,6 +173,11 @@ class ExactProjectionCache:
         ):
             return compute()
         key = self._key, name, self._numerical_settings(embedding.device.type)
+        if self._key == self._batch_all_hit_key and name in self._batch_all_hit_modules:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self.hits += 1
+                return cached[1]
         signature: tuple[Any, ...] | None
         try:
             signature = self._signature(module)
@@ -130,12 +191,11 @@ class ExactProjectionCache:
             signature = None
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
-        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+        from vllm.distributed import get_tensor_model_parallel_world_size
 
         world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
-            vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
-            hit = int(get_tp_group().all_reduce(vote).item()) == world_size
+            hit = self._tp_vote_all_hit(hit, embedding.device)
         if hit:
             assert cached is not None
             self.hits += 1

@@ -68,6 +68,7 @@ from .denoise_loop import (
     MINIMAX_H3_AUDIO_ROW_WIDTH,
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
     MiniMaxH3DenoiseBranch,
+    minimax_h3_publish_denoise_progress,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
@@ -75,7 +76,12 @@ from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .pipeline_minimax_h3 import (
+    MiniMaxH3Pipeline,
+    _broadcast_tensor,
+    _dit_rank_world,
+    _resolve_minimax_h3_text_encoder_quant_config,
+)
 
 logger = init_logger(__name__)
 
@@ -169,7 +175,7 @@ def minimax_h3_resize_image_output(images: torch.Tensor, width: int, height: int
     """
     if images.dtype != torch.uint8 or images.ndim != 4 or images.shape[1] != 3:
         raise ValueError(f"expected uint8 [B, 3, H, W] images, got {images.dtype} {list(images.shape)}")
-    if images.is_cuda:
+    if images.device.type in ("cuda", "npu"):
         # Same fixed-point arithmetic as Pillow, on the device (image_resize.py).
         return resize_lanczos_uint8(images, width, height)
     resized = []
@@ -261,8 +267,18 @@ def _euler_target_step(rows: torch.Tensor, velocity: torch.Tensor, n_cond: int, 
 
 
 def _image_packed_seq_len(used_rows: int) -> int:
-    """Used rows (text + target + references) rounded up to 16, plus 16 rows."""
-    return ((used_rows + 15) // 16) * 16 + 16
+    """Used rows (text + target + references) rounded up to 16, plus 16 rows.
+
+    When ``VLLM_OMNI_H3_SEQ_BUCKET`` (e.g. ``16640``) is set, pins all prompts
+    with ``min_len <= bucket`` to one static packed shape so MindIE-SD / ACLGraph
+    compilation never recompiles across varying prompt lengths while keeping
+    outputs bit-identical (padding rows live in document 1).
+    """
+    min_len = ((used_rows + 15) // 16) * 16 + 16
+    bucket = int(os.getenv("VLLM_OMNI_H3_SEQ_BUCKET", "0") or "0")
+    if bucket > 0 and min_len <= bucket:
+        return bucket
+    return min_len
 
 
 def _upright_rgb(image: Image.Image) -> Image.Image:
@@ -314,7 +330,14 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
             arrays = images.cpu().permute(0, 2, 3, 1).contiguous().numpy()
         if output_type == "np":
             return arrays
-        return [Image.fromarray(array) for array in arrays]
+        try:
+            from vllm_omni.entrypoints.openai.image_api_utils import LazyArrayImage
+        except Exception:
+            return [Image.fromarray(array) for array in arrays]
+        return [
+            LazyArrayImage(array, mode="RGB") if array.ndim == 3 and array.shape[-1] == 3 else Image.fromarray(array)
+            for array in arrays
+        ]
 
     return post_process_func
 
@@ -411,18 +434,19 @@ class MiniMaxH3ImagePipeline(
         self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
+        default_reuse_text = current_omni_platform.is_npu()
         self._reuse_refined_text = additional.get(
             "minimax_h3_reuse_refined_text",
-            False,
+            default_reuse_text,
         )
         if type(self._reuse_refined_text) is not bool:
             raise ValueError("minimax_h3_reuse_refined_text must be a bool")
-        if self._reuse_refined_text:
+        parallel = od_config.parallel_config
+        if self._reuse_refined_text and not current_omni_platform.is_npu():
             from vllm_omni.diffusion.attention.backends.flash_attn import (
                 FlashAttentionBackend,
             )
 
-            parallel = od_config.parallel_config
             if (
                 not current_omni_platform.is_cuda()
                 or transformer_quant_config is not None
@@ -458,6 +482,7 @@ class MiniMaxH3ImagePipeline(
 
         dit_group, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
+        self._dit_world = dit_world
         # VAE tiles are spread over every DiT rank; each tile keeps its
         # single-rank kernels, so outputs do not depend on the rank count.
         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
@@ -485,6 +510,7 @@ class MiniMaxH3ImagePipeline(
             device=self.device,
             load_model=rank < tp_size,
             encoder_group=self.text_encoder_group,
+            quant_config=_resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config),
         )
         if rank >= tp_size:
             # Ranks outside the text-encoder TP group hold no encoder weights.
@@ -517,14 +543,24 @@ class MiniMaxH3ImagePipeline(
         )
 
     def setup_compile(self) -> None:
-        """Keep the DiT eager; CUDA graphs still replay the VAE tile decode.
+        """Keep the DiT eager by default; opt-in MindIE-SD / ACLGraph via VLLM_OMNI_NPU_DIT_COMPILE."""
+        mode = os.getenv("VLLM_OMNI_NPU_DIT_COMPILE", "off").lower()
+        enforce_eager = bool(getattr(self.od_config, "enforce_eager", False))
+        if self.device.type == "npu" and not enforce_eager and mode in ("mindiesd", "aclgraph", "aclgraph_compile"):
+            from mindiesd.compilation import CompilationConfig, MindieSDBackend
 
-        Each request packs its own text/reference/target row counts, so
-        regional compilation of the DiT blocks recompiles past dynamo's limit
-        and falls back to eager without a measured speedup, while changing
-        the DiT numerics. The VAE graphs (``enable_cuda_graph_decode``) keep
-        the eager kernels and are therefore output-preserving.
-        """
+            CompilationConfig.aclgraph_only = mode == "aclgraph"
+            CompilationConfig.aclgraph_with_compile = mode == "aclgraph_compile"
+            backend = MindieSDBackend()
+            for idx, block in enumerate(self.transformer.blocks):
+                self.transformer.blocks[idx] = torch.compile(block, backend=backend)
+            logger.info(
+                "MiniMax-H3-Image: compiled %d DiT blocks with MindieSDBackend (mode=%s, seq_bucket=%s)",
+                len(self.transformer.blocks),
+                mode,
+                os.getenv("VLLM_OMNI_H3_SEQ_BUCKET", "0"),
+            )
+            return
         logger.info("MiniMax-H3-Image: DiT stays eager; VAE tile decode uses CUDA graphs: %s", self._vae_cuda_graph)
 
     # -- checkpoint resolution ----------------------------------------------
@@ -709,6 +745,11 @@ class MiniMaxH3ImagePipeline(
                 self.text_encoder.load_to_device()
                 hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
+        if self.text_encoder_tp_size == self._dit_world and hidden is not None:
+            # Every DiT rank participated in text-encoder TP and already holds
+            # the identical full [text_len, 5120] hidden state; skip redundant
+            # cross-rank broadcast and device round-trip.
+            return hidden.to(dtype=torch.bfloat16), tags
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
         return hidden.cpu(), tags
 
@@ -764,29 +805,46 @@ class MiniMaxH3ImagePipeline(
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
             refined_text = MiniMaxH3RefinedText()
-        with self.progress_bar(total=num_steps) as progress_bar:
-            for step in range(num_steps):
-                check_request_cancellation()
-                t = 1.0 - sigmas[step]
-                kwargs = branch.forward_kwargs(
-                    video_rows=video_rows,
-                    audio_rows=audio_rows,
-                    t_video=t,
-                    t_audio=t,
-                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
-                    audio_ref_cond_timestep=1.0,
-                )
-                # Only the target rows are read back below, and the update
-                # writes only them, so the anchor rows need neither re-copying
-                # nor a zeroed velocity.
-                kwargs["skip_mask_out_condition"] = True
-                velocity, _ = self.transformer(
-                    pdd_step=step,
-                    refined_text=refined_text,
-                    **kwargs,
-                )
-                _euler_target_step(video_rows, velocity, n_cond, deltas[step])
-                progress_bar.update()
+        step_cache = None
+        if not self.training and not torch.is_grad_enabled():
+            from .step_residual_cache import MiniMaxH3StepResidualCache
+
+            num_dit_blocks = len(getattr(self.transformer, "blocks", ())) or 50
+            step_cache = MiniMaxH3StepResidualCache.from_env(num_blocks=num_dit_blocks)
+        try:
+            with self.progress_bar(total=num_steps) as progress_bar:
+                for step in range(num_steps):
+                    check_request_cancellation()
+                    minimax_h3_publish_denoise_progress(step, sigmas[step], num_steps)
+                    t = 1.0 - sigmas[step]
+                    kwargs = branch.forward_kwargs(
+                        video_rows=video_rows,
+                        audio_rows=audio_rows,
+                        t_video=t,
+                        t_audio=t,
+                        imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                        audio_ref_cond_timestep=1.0,
+                    )
+                    # Only the target rows are read back below, and the update
+                    # writes only them, so the anchor rows need neither re-copying
+                    # nor a zeroed velocity.
+                    kwargs["skip_mask_out_condition"] = True
+                    call_kwargs: dict[str, Any] = {
+                        "pdd_step": step,
+                        "refined_text": refined_text,
+                    }
+                    if step_cache is not None:
+                        call_kwargs["step_cache"] = step_cache
+                    velocity, _ = self.transformer(
+                        **call_kwargs,
+                        **kwargs,
+                    )
+                    _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+                    progress_bar.update()
+        finally:
+            if step_cache is not None:
+                step_cache.clear()
+            minimax_h3_publish_denoise_progress(None, None, None)
         return video_rows[n_cond:]
 
     # no_grad, not inference_mode: the runner selects no_grad for layerwise
