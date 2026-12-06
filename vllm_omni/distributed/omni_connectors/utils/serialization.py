@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import atexit
 import mmap
 import os
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import asdict, fields, is_dataclass
 from typing import Any
@@ -29,6 +32,109 @@ _COMPLETION_OUTPUT_KEYS = frozenset({"index", "text", "token_ids", "finish_reaso
 # OmniRequestOutput has 'final_output_type' which is unique, or can be identified by
 # having 'finished' and ('images' or 'final_output_type')
 _OMNI_REQUEST_OUTPUT_KEYS = frozenset({"finished", "final_output_type"})
+
+# Persistent pre-mapped /dev/shm ring for Hop-2 PIL IPC (VLLM_OMNI_SHM_PIL_IPC=2).
+# Default 2 slots so warmup + req 1 pre-fault all PTEs and steady-state requests
+# incur zero shm_open/mmap/page-fault/munmap TLB shootdowns.
+_PIL_SHM_RING_SLOTS = max(2, min(8, int(os.getenv("VLLM_OMNI_SHM_PIL_RING_SLOTS", "2") or "2")))
+_PIL_SHM_RING_MIN_BYTES = 52 * 1024 * 1024
+_PIL_SHM_RING_LOCK = threading.Lock()
+_PIL_SHM_RING_SENDER: list[tuple[Any, int] | None] = [None] * _PIL_SHM_RING_SLOTS
+_PIL_SHM_RING_IDX = 0
+_PIL_SHM_RING_RECV: OrderedDict[str, Any] = OrderedDict()
+_PIL_SHM_RING_RECV_MAX = 16
+
+
+def _cleanup_pil_shm_ring() -> None:
+    with _PIL_SHM_RING_LOCK:
+        for i, entry in enumerate(_PIL_SHM_RING_SENDER):
+            if entry is not None:
+                shm, _ = entry
+                try:
+                    shm.close()
+                except Exception:
+                    pass
+                try:
+                    shm.unlink()
+                except Exception:
+                    pass
+                _PIL_SHM_RING_SENDER[i] = None
+        for shm in _PIL_SHM_RING_RECV.values():
+            try:
+                shm.close()
+            except Exception:
+                pass
+        _PIL_SHM_RING_RECV.clear()
+
+
+def _drop_pil_shm_ring_after_fork() -> None:
+    global _PIL_SHM_RING_IDX
+    for i in range(len(_PIL_SHM_RING_SENDER)):
+        _PIL_SHM_RING_SENDER[i] = None
+    _PIL_SHM_RING_RECV.clear()
+    _PIL_SHM_RING_IDX = 0
+
+
+atexit.register(_cleanup_pil_shm_ring)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_pil_shm_ring_after_fork)
+
+
+def _acquire_pil_shm_ring_slot(nbytes: int) -> Any:
+    global _PIL_SHM_RING_IDX
+    from multiprocessing import shared_memory
+
+    with _PIL_SHM_RING_LOCK:
+        idx = _PIL_SHM_RING_IDX % _PIL_SHM_RING_SLOTS
+        _PIL_SHM_RING_IDX += 1
+        entry = _PIL_SHM_RING_SENDER[idx]
+        if entry is not None and entry[1] >= nbytes:
+            return entry[0]
+        if entry is not None:
+            old_shm, _ = entry
+            try:
+                old_shm.close()
+            except Exception:
+                pass
+            try:
+                old_shm.unlink()
+            except Exception:
+                pass
+            _PIL_SHM_RING_SENDER[idx] = None
+        cap = max(nbytes, _PIL_SHM_RING_MIN_BYTES)
+        shm = shared_memory.SharedMemory(create=True, size=cap)
+        _PIL_SHM_RING_SENDER[idx] = (shm, cap)
+        return shm
+
+
+def _open_pil_shm_ring_recv(name: str) -> Any:
+    from multiprocessing import resource_tracker, shared_memory
+
+    with _PIL_SHM_RING_LOCK:
+        shm = _PIL_SHM_RING_RECV.get(name)
+        if shm is not None:
+            _PIL_SHM_RING_RECV.move_to_end(name)
+            return shm
+        shm = shared_memory.SharedMemory(name=name)
+        try:
+            resource_tracker.unregister(shm._name, "shared_memory")
+        except Exception:
+            pass
+        if hasattr(mmap, "MADV_WILLNEED"):
+            try:
+                shm_mmap = getattr(shm, "_mmap", None)
+                if shm_mmap is not None:
+                    shm_mmap.madvise(mmap.MADV_WILLNEED)
+            except Exception:
+                pass
+        _PIL_SHM_RING_RECV[name] = shm
+        while len(_PIL_SHM_RING_RECV) > _PIL_SHM_RING_RECV_MAX:
+            _, evicted = _PIL_SHM_RING_RECV.popitem(last=False)
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        return shm
 
 
 class OmniMsgpackEncoder:
@@ -120,12 +226,26 @@ class OmniMsgpackEncoder:
         arr = np.asarray(img, dtype=np.uint8)
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
-        if (
-            arr.nbytes >= 4_000_000
-            and os.getenv("VLLM_OMNI_SHM_PIL_IPC", "0") == "1"
-            and os.path.isdir("/dev/shm")
-        ):
+        shm_mode = os.getenv("VLLM_OMNI_SHM_PIL_IPC", "0").strip().lower()
+        if arr.nbytes >= 4_000_000 and shm_mode in ("1", "2", "ring") and os.path.isdir("/dev/shm"):
             try:
+                if shm_mode in ("2", "ring"):
+                    shm = _acquire_pil_shm_ring_slot(int(arr.nbytes))
+                    shm_view = np.ndarray(arr.shape, dtype=np.uint8, buffer=shm.buf[: arr.nbytes])
+                    np.copyto(shm_view, arr)
+                    del shm_view
+                    return {
+                        _PIL_IMAGE_MARKER: True,
+                        "mode": img.mode,
+                        "shape": list(arr.shape),
+                        "shm_handle": {
+                            "name": shm.name,
+                            "shape": list(arr.shape),
+                            "numpy_dtype": "uint8",
+                            "nbytes": int(arr.nbytes),
+                            "persistent_ring": True,
+                        },
+                    }
                 from multiprocessing import shared_memory
 
                 shm = shared_memory.SharedMemory(create=True, size=arr.nbytes)
@@ -340,19 +460,27 @@ class OmniMsgpackDecoder:
         shape = obj["shape"]
         shm_handle = obj.get("shm_handle")
         if shm_handle is not None:
-            from vllm_omni.diffusion.ipc import _array_from_shm
+            if shm_handle.get("persistent_ring"):
+                shm = _open_pil_shm_ring_recv(shm_handle["name"])
+                arr = np.ndarray(
+                    shm_handle["shape"],
+                    dtype=np.uint8,
+                    buffer=shm.buf[: shm_handle["nbytes"]],
+                )
+            else:
+                from vllm_omni.diffusion.ipc import _array_from_shm
 
-            arr = _array_from_shm(shm_handle)
-            # Pre-populate PTEs in one syscall before multi-threaded PNG encoding
-            # to avoid 16-thread minor page-fault contention on mmap_lock.
-            if hasattr(mmap, "MADV_WILLNEED"):
-                try:
-                    shm = getattr(getattr(arr, "base", None), "shm", None)
-                    shm_mmap = getattr(shm, "_mmap", None)
-                    if shm_mmap is not None:
-                        shm_mmap.madvise(mmap.MADV_WILLNEED)
-                except Exception:
-                    pass
+                arr = _array_from_shm(shm_handle)
+                # Pre-populate PTEs in one syscall before multi-threaded PNG encoding
+                # to avoid 16-thread minor page-fault contention on mmap_lock.
+                if hasattr(mmap, "MADV_WILLNEED"):
+                    try:
+                        shm = getattr(getattr(arr, "base", None), "shm", None)
+                        shm_mmap = getattr(shm, "_mmap", None)
+                        if shm_mmap is not None:
+                            shm_mmap.madvise(mmap.MADV_WILLNEED)
+                    except Exception:
+                        pass
         else:
             data = obj["data"]
             arr = np.frombuffer(data, dtype=np.uint8).reshape(shape)

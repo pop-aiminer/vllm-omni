@@ -19,9 +19,12 @@ or ``VLLM_OMNI_NPU_A2A_ROPE_OVERLAP=2`` (V/Q async on side stream, K sync on com
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as dist
 
+from vllm_omni.diffusion.layers import fused_qk_norm_rope as _fused_qk_rope_mod
 from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
     _npu_apply_rope_table,
     _npu_get_expanded_cos_sin,
@@ -106,24 +109,43 @@ class NPUAsyncQKVAllToAllRunner:
         with torch.npu.stream(side):
             work_v = dist.all_to_all_single(self.v_out, self.v_in, group=self.group, async_op=True)
 
-        # 2. Compute Q RMSNorm + RoPE on compute stream while V HCCL runs in parallel.
-        cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
-        q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
-        q_rot = _npu_apply_rope_table(q_norm, rope_table, rotary_dim, cos_sin=cos_sin)
+        fused_single_fn = (
+            getattr(_fused_qk_rope_mod, "npu_fused_rms_norm_rope_single", None)
+            if os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "2").strip() != "0"
+            else None
+        )
 
-        # 3. Stage Q on compute stream and launch async Q All-to-All on side.
-        self.q_in.copy_(q_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
+        # 2. Compute Q RMSNorm + RoPE (direct-to-wire when kernels/11 is active) while V HCCL runs.
+        if fused_single_fn is not None:
+            q_wire = fused_single_fn(
+                q, q_weight, rope_table, eps, rotary_dim=rotary_dim, out_ulysses=self.q_in
+            )
+            if q_wire is not self.q_in:
+                self.q_in.copy_(q_wire.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
+            cos_sin = None
+        else:
+            cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
+            q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
+            q_rot = _npu_apply_rope_table(q_norm, rope_table, rotary_dim, cos_sin=cos_sin)
+            # 3. Stage Q on compute stream and launch async Q All-to-All on side.
+            self.q_in.copy_(q_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
         self.ev_q.record(compute)
         side.wait_event(self.ev_q)
         with torch.npu.stream(side):
             work_q = dist.all_to_all_single(self.q_out, self.q_in, group=self.group, async_op=True)
 
-        # 4. Compute K RMSNorm + RoPE on compute stream while Q HCCL runs in parallel.
-        k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
-        k_rot = _npu_apply_rope_table(k_norm, rope_table, rotary_dim, cos_sin=cos_sin)
-
-        # 5. Stage K and complete all three forward All-to-Alls.
-        self.k_in.copy_(k_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
+        # 4. Compute K RMSNorm + RoPE (direct-to-wire when kernels/11 is active) while Q HCCL runs.
+        if fused_single_fn is not None:
+            k_wire = fused_single_fn(
+                k, k_weight, rope_table, eps, rotary_dim=rotary_dim, out_ulysses=self.k_in
+            )
+            if k_wire is not self.k_in:
+                self.k_in.copy_(k_wire.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
+        else:
+            k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
+            k_rot = _npu_apply_rope_table(k_norm, rope_table, rotary_dim, cos_sin=cos_sin)
+            # 5. Stage K and complete all three forward All-to-Alls.
+            self.k_in.copy_(k_rot.view(s, n, hpr, d).unsqueeze(0).permute(2, 1, 0, 3, 4))
         if mode == 2:
             work_v.wait()
             work_q.wait()
