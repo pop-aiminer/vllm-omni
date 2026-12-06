@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import mmap
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, fields, is_dataclass
 from typing import Any
@@ -114,10 +116,43 @@ class OmniMsgpackEncoder:
         }
 
     def _encode_pil_image(self, img: Image.Image) -> dict[str, Any]:
-        """Encode PIL.Image to dict without an extra raw-bytes copy."""
+        """Encode PIL.Image to dict, optionally routing large images via POSIX /dev/shm."""
         arr = np.asarray(img, dtype=np.uint8)
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
+        if (
+            arr.nbytes >= 4_000_000
+            and os.getenv("VLLM_OMNI_SHM_PIL_IPC", "0") == "1"
+            and os.path.isdir("/dev/shm")
+        ):
+            try:
+                from multiprocessing import shared_memory
+
+                shm = shared_memory.SharedMemory(create=True, size=arr.nbytes)
+                shm_view = np.ndarray(arr.shape, dtype=np.uint8, buffer=shm.buf[: arr.nbytes])
+                try:
+                    try:
+                        np.copyto(shm_view, arr)
+                    finally:
+                        del shm_view
+                        shm.close()
+                except BaseException:
+                    shm.unlink()
+                    raise
+                return {
+                    _PIL_IMAGE_MARKER: True,
+                    "mode": img.mode,
+                    "shape": list(arr.shape),
+                    "shm_handle": {
+                        "name": shm.name,
+                        "shape": list(arr.shape),
+                        "numpy_dtype": "uint8",
+                        "nbytes": int(arr.nbytes),
+                        "borrow_on_unpack": True,
+                    },
+                }
+            except Exception:
+                pass
         return {
             _PIL_IMAGE_MARKER: True,
             "mode": img.mode,
@@ -300,11 +335,27 @@ class OmniMsgpackDecoder:
         return np.frombuffer(data, dtype=dtype).reshape(shape)
 
     def _decode_pil_image(self, obj: dict[str, Any]) -> Image.Image:
-        """Decode dict to PIL.Image."""
+        """Decode dict to PIL.Image (zero-copy borrow when routed via /dev/shm)."""
         mode = obj["mode"]
         shape = obj["shape"]
-        data = obj["data"]
-        arr = np.frombuffer(data, dtype=np.uint8).reshape(shape)
+        shm_handle = obj.get("shm_handle")
+        if shm_handle is not None:
+            from vllm_omni.diffusion.ipc import _array_from_shm
+
+            arr = _array_from_shm(shm_handle)
+            # Pre-populate PTEs in one syscall before multi-threaded PNG encoding
+            # to avoid 16-thread minor page-fault contention on mmap_lock.
+            if hasattr(mmap, "MADV_WILLNEED"):
+                try:
+                    shm = getattr(getattr(arr, "base", None), "shm", None)
+                    shm_mmap = getattr(shm, "_mmap", None)
+                    if shm_mmap is not None:
+                        shm_mmap.madvise(mmap.MADV_WILLNEED)
+                except Exception:
+                    pass
+        else:
+            data = obj["data"]
+            arr = np.frombuffer(data, dtype=np.uint8).reshape(shape)
         if mode in ("L", "RGB", "RGBA"):
             try:
                 from vllm_omni.entrypoints.openai.image_api_utils import LazyArrayImage

@@ -69,6 +69,7 @@ from .denoise_loop import (
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
     MiniMaxH3DenoiseBranch,
     minimax_h3_publish_denoise_progress,
+    minimax_h3_set_adabsa_pre_permuted,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
@@ -790,12 +791,58 @@ class MiniMaxH3ImagePipeline(
         )
         tags = packed["token_tags"].clone()
         tags[packed["text_pos"].view(-1)] = text_tags
-        branch = MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden, token_tags=tags, device=self.device)
-        branch.prepare_rope_table(self.transformer)
         n_cond = int(anchors.shape[0])
         _require_reference_prefix(packed["update_mask"], n_cond)
+        global_2d_perm_dev: torch.Tensor | None = None
+        global_2d_inv_dev: torch.Tensor | None = None
+        if (
+            os.getenv("VLLM_OMNI_ADABSA_GLOBAL_2D", "0") == "1"
+            and n_cond == 0
+            and not grids
+            and self.device.type == "npu"
+            and packed.get("video_spans")
+            and len(packed["video_spans"]) == 1
+        ):
+            from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v2 import _span_rearranged_indices
+
+            span0 = packed["video_spans"][0]
+            start0 = int(span0["start"])
+            shape0 = tuple(int(dim) for dim in span0["latent_grid"])
+            vis_len = int(target_noise.shape[0])
+            img_pos_flat = packed["img_pos"].view(-1).to(torch.long)
+            if (
+                shape0[0] * shape0[1] * shape0[2] == vis_len
+                and int(img_pos_flat.numel()) == vis_len
+                and int(img_pos_flat[0]) == start0
+            ):
+                perm_cache = getattr(self, "_global_2d_perm_cache", None)
+                if perm_cache is None:
+                    perm_cache = {}
+                    self._global_2d_perm_cache = perm_cache
+                cache_key = (shape0, self.device)
+                cached_perm = perm_cache.get(cache_key)
+                if cached_perm is None:
+                    vis_perm_cpu = _span_rearranged_indices(0, shape0, "BSND", torch.device("cpu"))
+                    vis_perm_dev = vis_perm_cpu.to(self.device)
+                    vis_inv_dev = torch.empty_like(vis_perm_dev)
+                    vis_inv_dev[vis_perm_dev] = torch.arange(
+                        vis_len, device=self.device, dtype=torch.long
+                    )
+                    cached_perm = (vis_perm_cpu, vis_perm_dev, vis_inv_dev)
+                    perm_cache[cache_key] = cached_perm
+                vis_perm_cpu, global_2d_perm_dev, global_2d_inv_dev = cached_perm
+                img_pos_ids = packed["img_position_ids"].clone()
+                img_pos_ids[img_pos_flat] = img_pos_ids[img_pos_flat].index_select(0, vis_perm_cpu)
+                packed = dict(packed)
+                packed["img_position_ids"] = img_pos_ids
+
+        branch = MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden, token_tags=tags, device=self.device)
+        branch.prepare_rope_table(self.transformer)
         anchors = anchors.to(self.device)
-        video_rows = torch.cat((anchors, target_noise.to(self.device)), dim=0)
+        target_dev = target_noise.to(self.device)
+        if global_2d_perm_dev is not None:
+            target_dev = target_dev.index_select(0, global_2d_perm_dev)
+        video_rows = torch.cat((anchors, target_dev), dim=0)
         audio_rows = torch.empty((0, MINIMAX_H3_AUDIO_ROW_WIDTH), device=self.device, dtype=torch.float32)
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
@@ -812,6 +859,8 @@ class MiniMaxH3ImagePipeline(
             num_dit_blocks = len(getattr(self.transformer, "blocks", ())) or 50
             step_cache = MiniMaxH3StepResidualCache.from_env(num_blocks=num_dit_blocks)
         try:
+            if global_2d_inv_dev is not None:
+                minimax_h3_set_adabsa_pre_permuted(True)
             with self.progress_bar(total=num_steps) as progress_bar:
                 for step in range(num_steps):
                     check_request_cancellation()
@@ -842,10 +891,14 @@ class MiniMaxH3ImagePipeline(
                     _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                     progress_bar.update()
         finally:
+            minimax_h3_set_adabsa_pre_permuted(False)
             if step_cache is not None:
                 step_cache.clear()
             minimax_h3_publish_denoise_progress(None, None, None)
-        return video_rows[n_cond:]
+        result = video_rows[n_cond:]
+        if global_2d_inv_dev is not None:
+            result = result.index_select(0, global_2d_inv_dev)
+        return result
 
     # no_grad, not inference_mode: the runner selects no_grad for layerwise
     # offload (DLO), whose hooks read tensor version counters.

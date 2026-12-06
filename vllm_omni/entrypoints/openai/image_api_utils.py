@@ -25,6 +25,7 @@ import io
 import os
 import struct
 import threading
+import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -54,14 +55,14 @@ class LazyArrayImage(PIL.Image.Image):
     def _materialize(self) -> None:
         if self._im is None and self._array is not None:
             materialized = PIL.Image.fromarray(self._array, mode=self._mode)
-            self._im = materialized._im
-            self._mode = materialized._mode
-            self._size = materialized._size
+            self._im = materialized.im
+            self._mode = materialized.mode
+            self._size = materialized.size
 
     @property
     def im(self):
         self._materialize()
-        return super().im
+        return self._im
 
     @im.setter
     def im(self, value) -> None:
@@ -191,7 +192,21 @@ def encode_image_base64_with_compression(
 _UNCOMPRESSED_PNG_MODES = {"L": (0, 1), "RGB": (2, 3), "RGBA": (6, 4)}
 _STORED_BLOCK = 65535
 _IDAT_CHUNK = 8 << 20
-_PNG_THREADS = min(16, max(8, os.cpu_count() or 8))
+_EMPTY_STORED_BLOCK = b"\x00\x00\x00\xff\xff"
+_ZLIB_HEADER = b"\x78\x01"
+
+
+def _resolve_png_threads() -> int:
+    raw = os.getenv("VLLM_OMNI_PNG_THREADS")
+    if raw:
+        try:
+            return max(1, min(32, int(raw)))
+        except ValueError:
+            pass
+    return min(16, max(8, os.cpu_count() or 8))
+
+
+_PNG_THREADS = _resolve_png_threads()
 _PNG_POOL: ThreadPoolExecutor | None = None
 _PNG_SCRATCH_LOCK = threading.Lock()
 _PNG_SCRATCH_BUF: np.ndarray | None = None
@@ -243,14 +258,19 @@ def _parallel_ranges(fn, total: int) -> None:
     list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
 
 
-def _encode_png_uncompressed_into(
+def _encode_png_uncompressed_fast(
     image: PIL.Image.Image,
     scratch: np.ndarray | None = None,
-) -> tuple[np.ndarray, int]:
+    *,
+    emit_b64_chunks: bool = False,
+) -> tuple[np.ndarray, int, list[bytes] | None]:
     """Encode an 8-bit L/RGB/RGBA image into a caller-supplied or new uint8 array.
 
-    Returns ``(buffer, nbytes)`` where ``buffer[:nbytes]`` holds the complete
-    uncompressed PNG byte stream.
+    When ``emit_b64_chunks=True`` and ``row_bytes <= _STORED_BLOCK``, each
+    non-final IDAT chunk is 3-byte aligned with 0..2 RFC 1951 empty stored
+    blocks (0..10 bytes) so every worker thread fuses ``pybase64.b64encode``
+    into the same single ``fill_chunk`` pass (1 thread-pool barrier instead of
+    2) while keeping per-block Adler-32 and CRC-32 L1/L2-cache resident.
     """
     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
     width, height = image.size
@@ -266,7 +286,7 @@ def _encode_png_uncompressed_into(
         head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
         end = _png_chunk(b"IEND", b"")
 
-        chunk_specs = []
+        chunk_specs: list[tuple[int, int, int, int, int, int, int, int]] = []
         pos = len(head)
         for ci in range(chunks):
             b0 = ci * blocks_per_chunk
@@ -274,27 +294,38 @@ def _encode_png_uncompressed_into(
             r0 = b0 * rows_per_block
             r1 = min(height, b1 * rows_per_block)
             n_blk = b1 - b0
-            payload_len = (2 if ci == 0 else 0) + (r1 - r0) * row_bytes + 5 * n_blk + (4 if ci == chunks - 1 else 0)
-            chunk_specs.append((ci, pos, b0, b1, payload_len))
+            is_last = ci == chunks - 1
+            base_payload_len = (2 if ci == 0 else 0) + (r1 - r0) * row_bytes + 5 * n_blk + (4 if is_last else 0)
+            pad_blocks = (base_payload_len % 3) if (emit_b64_chunks and not is_last) else 0
+            payload_len = base_payload_len + 5 * pad_blocks
+            b64_start = 0 if ci == 0 else pos
+            if not is_last:
+                b64_end = pos + 12 + payload_len
+            else:
+                ready_end = pos + 8 + payload_len - 4
+                b64_end = b64_start + ((ready_end - b64_start) // 3) * 3
+            chunk_specs.append((ci, pos, b0, b1, payload_len, pad_blocks, b64_start, b64_end))
             pos += 8 + payload_len + 4
         total_bytes = pos + len(end)
         if scratch is not None and scratch.size >= total_bytes:
             output = scratch[:total_bytes]
         else:
             output = np.empty(total_bytes, dtype=np.uint8)
-        output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
-        output[pos:total_bytes] = np.frombuffer(end, dtype=np.uint8)
+        out_mv = memoryview(output).cast("B")
+        out_mv[: len(head)] = head
+        out_mv[pos:total_bytes] = end
         idat_crc = zlib.crc32(b"IDAT")
         adlers = [1] * chunks
         raw_lens = [0] * chunks
+        last_crc = [idat_crc]
+        b64_chunks: list[bytes] | None = [b""] * chunks if emit_b64_chunks else None
 
-        def fill_chunk(spec: tuple[int, int, int, int, int]) -> None:
-            ci, out_pos, b0, b1, payload_len = spec
-            output[out_pos : out_pos + 8] = np.frombuffer(struct.pack(">I", payload_len) + b"IDAT", dtype=np.uint8)
+        def fill_chunk(spec: tuple[int, int, int, int, int, int, int, int]) -> None:
+            ci, out_pos, b0, b1, payload_len, pad_blocks, b64_start, b64_end = spec
+            out_mv[out_pos : out_pos + 8] = struct.pack(">I", payload_len) + b"IDAT"
             cur = out_pos + 8
             if ci == 0:
-                output[cur] = 0x78
-                output[cur + 1] = 0x01
+                out_mv[cur : cur + 2] = _ZLIB_HEADER
                 cur += 2
             adl = 1
             rlen = 0
@@ -303,39 +334,42 @@ def _encode_png_uncompressed_into(
                 rb1 = min(height, rb0 + rows_per_block)
                 n_rows = rb1 - rb0
                 blen = n_rows * row_bytes
-                output[cur] = 1 if b == blocks - 1 else 0
-                output[cur + 1] = blen & 0xFF
-                output[cur + 2] = blen >> 8
-                output[cur + 3] = (~blen) & 0xFF
-                output[cur + 4] = (~blen >> 8) & 0xFF
+                out_mv[cur : cur + 5] = struct.pack(
+                    "<BHH", 1 if b == blocks - 1 else 0, blen, blen ^ 0xFFFF
+                )
                 cur += 5
                 block_view = output[cur : cur + blen].reshape(n_rows, row_bytes)
                 block_view[:, 0] = 0
                 block_view[:, 1:] = pixels[rb0:rb1]
-                adl = zlib.adler32(memoryview(output[cur : cur + blen]), adl)
+                adl = zlib.adler32(out_mv[cur : cur + blen], adl)
                 rlen += blen
                 cur += blen
+            if pad_blocks:
+                pad = _EMPTY_STORED_BLOCK * pad_blocks
+                out_mv[cur : cur + len(pad)] = pad
+                cur += len(pad)
             adlers[ci] = adl
             raw_lens[ci] = rlen
             if ci < chunks - 1:
-                crc = zlib.crc32(memoryview(output[out_pos + 8 : out_pos + 8 + payload_len]), idat_crc) & 0xFFFFFFFF
-                output[out_pos + 8 + payload_len : out_pos + 12 + payload_len] = np.frombuffer(
-                    struct.pack(">I", crc), dtype=np.uint8
-                )
+                crc = zlib.crc32(out_mv[out_pos + 8 : out_pos + 8 + payload_len], idat_crc) & 0xFFFFFFFF
+                out_mv[out_pos + 8 + payload_len : out_pos + 12 + payload_len] = struct.pack(">I", crc)
+            else:
+                last_crc[0] = zlib.crc32(out_mv[out_pos + 8 : out_pos + 8 + payload_len - 4], idat_crc)
+            if b64_chunks is not None:
+                b64_chunks[ci] = base64.b64encode(out_mv[b64_start:b64_end])
 
         list(_png_pool().map(fill_chunk, chunk_specs))
         total_adler = adlers[0]
         for ci in range(1, chunks):
             total_adler = _adler32_combine(total_adler, adlers[ci], raw_lens[ci])
-        _, out_pos, _, _, payload_len = chunk_specs[-1]
-        output[out_pos + 8 + payload_len - 4 : out_pos + 8 + payload_len] = np.frombuffer(
-            struct.pack(">I", total_adler & 0xFFFFFFFF), dtype=np.uint8
-        )
-        crc = zlib.crc32(memoryview(output[out_pos + 8 : out_pos + 8 + payload_len]), idat_crc) & 0xFFFFFFFF
-        output[out_pos + 8 + payload_len : out_pos + 12 + payload_len] = np.frombuffer(
-            struct.pack(">I", crc), dtype=np.uint8
-        )
-        return output, total_bytes
+        _, out_pos, _, _, payload_len, _, _, last_b64_end = chunk_specs[-1]
+        adler_bytes = struct.pack(">I", total_adler & 0xFFFFFFFF)
+        out_mv[out_pos + 8 + payload_len - 4 : out_pos + 8 + payload_len] = adler_bytes
+        crc = zlib.crc32(adler_bytes, last_crc[0]) & 0xFFFFFFFF
+        out_mv[out_pos + 8 + payload_len : out_pos + 12 + payload_len] = struct.pack(">I", crc)
+        if b64_chunks is not None:
+            b64_chunks.append(base64.b64encode(out_mv[last_b64_end:total_bytes]))
+        return output, total_bytes, b64_chunks
 
     pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
     raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
@@ -395,6 +429,19 @@ def _encode_png_uncompressed_into(
         )
 
     list(_png_pool().map(write_chunk, range(chunks)))
+    return output, total_bytes, (b64encode_parallel_chunks(output[:total_bytes]) if emit_b64_chunks else None)
+
+
+def _encode_png_uncompressed_into(
+    image: PIL.Image.Image,
+    scratch: np.ndarray | None = None,
+) -> tuple[np.ndarray, int]:
+    """Encode an 8-bit L/RGB/RGBA image into a caller-supplied or new uint8 array.
+
+    Returns ``(buffer, nbytes)`` where ``buffer[:nbytes]`` holds the complete
+    uncompressed PNG byte stream.
+    """
+    output, total_bytes, _ = _encode_png_uncompressed_fast(image, scratch=scratch, emit_b64_chunks=False)
     return output, total_bytes
 
 
@@ -438,6 +485,132 @@ def b64encode_parallel_into(src: memoryview | bytes | bytearray, dst: memoryview
 
     list(_png_pool().map(encode_slice, specs))
     return out_len
+
+
+def b64encode_parallel_chunks(src: memoryview | bytes | bytearray) -> list[bytes]:
+    """Parallel base64-encode ``src`` into immutable ``bytes`` chunks (bit-exact with pybase64)."""
+    src_mv = memoryview(src).cast("B")
+    total = len(src_mv)
+    if total == 0:
+        return []
+    if total < (1 << 20):
+        return [base64.b64encode(src_mv)]
+    chunk_in = max(3, ((total // _PNG_THREADS) // 3) * 3)
+    slices: list[memoryview] = []
+    pos = 0
+    while pos < total:
+        nxt = min(total, pos + chunk_in)
+        if total - nxt < chunk_in // 2:
+            nxt = total
+        slices.append(src_mv[pos:nxt])
+        pos = nxt
+    return list(_png_pool().map(base64.b64encode, slices))
+
+
+def _encode_image_b64_chunks(
+    image: PIL.Image.Image,
+    *,
+    output_format: str,
+    output_compression: int,
+    scratch: np.ndarray | None = None,
+) -> tuple[list[bytes], np.ndarray | None, int]:
+    image = prepare_image_for_output_format(image, output_format)
+    pil_format = "jpeg" if output_format == "jpg" else output_format
+    save_kwargs: dict[str, int] = {}
+    if output_format in ("jpg", "jpeg", "webp"):
+        save_kwargs["quality"] = output_compression
+    elif output_format == "png":
+        save_kwargs["compress_level"] = max(0, min(9, 9 - output_compression // 11))
+    if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
+        buf, nbytes, b64_chunks = _encode_png_uncompressed_fast(image, scratch=scratch, emit_b64_chunks=True)
+        assert b64_chunks is not None
+        return b64_chunks, buf, nbytes
+    bio = io.BytesIO()
+    image.save(bio, format=pil_format, **save_kwargs)
+    raw_mv = bio.getbuffer()
+    return b64encode_parallel_chunks(raw_mv), None, len(raw_mv)
+
+
+def build_image_json_chunks(
+    template: bytes,
+    placeholders: list[bytes],
+    images: list[PIL.Image.Image],
+    *,
+    output_format: str,
+    output_compression: int,
+    timing_out: dict[str, float] | None = None,
+) -> tuple[list[bytes], int]:
+    """Build immutable HTTP JSON response chunks without allocating a 67 MiB staging buffer.
+
+    Returns ``(chunks, total_len)`` where ``b"".join(chunks)`` is a valid JSON
+    ``ImageGenerationResponse`` with exact length ``total_len``, safe for
+    asynchronous ``StreamingResponse`` transmission under concurrent requests.
+    """
+    global _PNG_SCRATCH_BUF
+    t0 = time.perf_counter() if timing_out is not None else 0.0
+
+    segments: list[bytes] = []
+    cursor = 0
+    for token in placeholders:
+        idx = template.find(token, cursor)
+        if idx < 0:
+            raise ValueError("Placeholder token missing from serialized JSON template")
+        segments.append(template[cursor:idx])
+        cursor = idx + len(token)
+    segments.append(template[cursor:])
+
+    chunks: list[bytes] = []
+    raw_bytes_total = 0
+    if len(images) == 1:
+        use_scratch = _PNG_SCRATCH_LOCK.acquire(blocking=False)
+        try:
+            scratch = _PNG_SCRATCH_BUF if use_scratch else None
+            b64_chunks, used_buf, raw_nbytes = _encode_image_b64_chunks(
+                images[0],
+                output_format=output_format,
+                output_compression=output_compression,
+                scratch=scratch,
+            )
+            raw_bytes_total = raw_nbytes
+            if use_scratch and used_buf is not None and (_PNG_SCRATCH_BUF is None or used_buf.size > _PNG_SCRATCH_BUF.size):
+                _PNG_SCRATCH_BUF = used_buf
+        finally:
+            if use_scratch:
+                _PNG_SCRATCH_LOCK.release()
+        seg0, seg1 = segments[0], segments[1]
+        if seg0:
+            chunks.append(seg0)
+        if b64_chunks:
+            chunks.extend(b64_chunks[:-1])
+            tail = b64_chunks[-1] + seg1 if seg1 else b64_chunks[-1]
+            if tail:
+                chunks.append(tail)
+        elif seg1:
+            chunks.append(seg1)
+    else:
+        for seg, img in zip(segments, images):
+            if seg:
+                chunks.append(seg)
+            b64_chunks, _, raw_nbytes = _encode_image_b64_chunks(
+                img,
+                output_format=output_format,
+                output_compression=output_compression,
+                scratch=None,
+            )
+            raw_bytes_total += raw_nbytes
+            chunks.extend(c for c in b64_chunks if c)
+        tail = segments[-1]
+        if tail:
+            chunks.append(tail)
+
+    total_len = sum(len(c) for c in chunks)
+    if timing_out is not None:
+        timing_out["encode_ms"] = (time.perf_counter() - t0) * 1000.0
+        timing_out["raw_bytes"] = float(raw_bytes_total)
+        timing_out["out_bytes"] = float(total_len)
+        timing_out["chunks"] = float(len(chunks))
+        timing_out["threads"] = float(_PNG_THREADS)
+    return chunks, total_len
 
 
 def _encode_image_raw_bytes(

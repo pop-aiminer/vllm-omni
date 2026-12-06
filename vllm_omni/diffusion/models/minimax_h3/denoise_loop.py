@@ -62,6 +62,20 @@ def minimax_h3_publish_denoise_progress(
     set_forward_context_denoise_total_steps(total_steps)
 
 
+_MINIMAX_H3_ADABSA_PRE_PERMUTED: bool = False
+
+
+def minimax_h3_set_adabsa_pre_permuted(enabled: bool) -> None:
+    """Mark whether visual tokens in the active request are pre-permuted in 2D tile order."""
+    global _MINIMAX_H3_ADABSA_PRE_PERMUTED
+    _MINIMAX_H3_ADABSA_PRE_PERMUTED = bool(enabled)
+
+
+def minimax_h3_is_adabsa_pre_permuted() -> bool:
+    """Return True when visual tokens are already in 2D AdaBSA tile order."""
+    return _MINIMAX_H3_ADABSA_PRE_PERMUTED
+
+
 class MiniMaxH3DenoiseBranch:
     """Static per-branch state: packed layout + fixed forward kwargs.
 
