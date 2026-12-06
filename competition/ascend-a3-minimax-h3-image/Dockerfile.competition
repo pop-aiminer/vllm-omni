@@ -5,9 +5,9 @@
 # Build from the deliverables directory:
 #   docker build -f Dockerfile.competition -t minimax-h3-image-a3:competition .
 #
-# Run (mount official MiniMax-H3-Image weights to /workspace/MiniMax-H3-Image):
+# Run (mount official MiniMax-H3-Image weights to /home/model_weights/MiniMax-H3-Image):
 #   docker run --rm --net=host --ipc=host --shm-size=16g \
-#     -v /path/to/MiniMax-H3-Image:/workspace/MiniMax-H3-Image:ro \
+#     -v /path/to/MiniMax-H3-Image:/home/model_weights/MiniMax-H3-Image:ro \
 #     minimax-h3-image-a3:competition
 
 ARG BASE_IMAGE=quay.io/ascend/vllm-omni:minimax-h3-image-a3
@@ -19,7 +19,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /opt/minimax_h3_opt
 
-# Copy all 16 verified optimization patches (pipeline/01..07 + kernels/01..09) and launcher.
+# Copy all 19 verified optimization patches (pipeline/01..09 + kernels/01..10) and launcher.
 COPY patches/ /opt/minimax_h3_opt/patches/
 COPY apply_all_patches.sh /opt/minimax_h3_opt/apply_all_patches.sh
 COPY start.sh /opt/minimax_h3_opt/start.sh
@@ -30,6 +30,8 @@ RUN chmod +x /opt/minimax_h3_opt/apply_all_patches.sh /opt/minimax_h3_opt/start.
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/ipc.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/distributed/comm.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/attention/layer.py \
+      /vllm-workspace/vllm-omni/vllm_omni/diffusion/attention/parallel/ulysses.py \
+      /vllm-workspace/vllm-omni/vllm_omni/diffusion/attention/parallel/ulysses_async_qkv_npu.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/attention/parallel/ulysses_overlap_npu.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/attention/backends/flash_attn.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/attention/backends/rainfusion_attn.py \

@@ -2,22 +2,24 @@
 # Auto-scaling launcher for optimized MiniMax-H3-Image on Huawei Ascend A3 (1/2/4/8 dies).
 #
 # Modes (env MODE or --mode):
-#   turbo    (default): Round 2 Competition Champion (R2-Exp3, 16-patch stack):
-#                       Online INT8 DiT (INT8_NZ nk_t) + AdaBSA 2D (stride=8, multi-block
-#                       text pinning, MASK_REUSE="1,3", dense Step-0 + 0.85/0.86 schedule)
-#                       + Step-5-fresh L0..20 ATTN_CACHE="2:0-14,4:0-21" (exact BF16)
-#                       + AscendLaserAttention + Maskless Modulation (kernels/08)
-#                       + Zero-Precopy Reverse All-to-All (kernels/09)
-#                       + Fused Eager VAE (NPU_FA B=32) + DiT block-boundary fusion
-#                       + RoPE inplace + AdaLN CPU offload + zero-copy IPC/parallel-b64 JSON
+#   turbo    (default): Round 3 Final Competition Champion (R3-Exp2c + pipeline/09 v2, 19-patch stack):
+#                       Online INT8 DiT (INT8_NZ nk_t) + Global 1-Time 2D AdaBSA (Native BSND,
+#                       stride=8, multi-block text pinning, Step-0 Hybrid L6..44=0.75, Layer-Diff
+#                       1-4:0-21=0.90/21-50=0.85, 5:0-21=0.88/21-50=0.85, MASK_REUSE="0-21:1;21-50:1,3")
+#                       + Step-5-fresh L0..20 ATTN_CACHE="2:0-18,4:0-21" (exact BF16, ZERO FFN_CACHE,
+#                       L21..49 100% fresh) + Bit-Exact Async V/Q Ulysses A2A-RoPE Overlap (=2)
+#                       + AscendLaserAttention + Maskless Modulation + Zero-Precopy Reverse A2A
+#                       + Fused Eager BF16_NZ VAE (NPU_FA, B=37) + DiT block-boundary fusion
+#                       + RoPE inplace + AdaLN CPU offload + Fused Single-Pass PNG+b64 StreamingResponse
 #                       + TASK_QUEUE_ENABLE=2 + HCCL_OP_EXPANSION_MODE=AIV
-#   fast              : Optional sub-8s speed preset (R2-Exp8, 7.884s / 3.14x, 99.69% CLIP):
-#                       Same 16-patch stack + Step-5-fresh checkerboard ATTN_CACHE
-#                       ("2:0-18,3:18-29+48-50,4:0-18") + Step-3 FFN_CACHE ("3:0-8+11+13+49")
-#                       + 0.0,0.87,0.87,0.88,0.88,0.88 schedule
+#   fast              : Ultra-conservative Round 3 lossless-attention preset (R3-Exp1b + pipeline/09 v2):
+#                       100% dense Step-0 + uniform 0.85/0.86 AdaBSA + ATTN_CACHE="2:0-14,4:0-21"
+#                       + full Round 3 lossless stack (Global2D + BSND + A2A-RoPE=2 + VAE BF16_NZ B=37
+#                       + Fused Streaming PNG+b64)
 #   lossless          : 100% lossless BF16 DiT (BF16_NZ) + AscendLaserAttention (dense)
-#                       + Maskless Modulation + Zero-Precopy Reverse A2A + Fused Eager VAE
-#                       + DiT block-boundary fusion + AdaLN CPU offload + zero-copy IPC/JSON
+#                       + Async A2A-RoPE Overlap + Maskless Modulation + Zero-Precopy Reverse A2A
+#                       + Fused Eager BF16_NZ VAE (B=37) + DiT block-boundary fusion
+#                       + AdaLN CPU offload + Fused Single-Pass PNG+b64 StreamingResponse
 #
 # Key environment overrides:
 #   MODEL_PATH        Path to MiniMax-H3-Image weights (or pass as $1 / --model)
@@ -25,7 +27,7 @@
 #   HOST / PORT       Bind host/port (default: 0.0.0.0 / 18089; or pass --port)
 #   NUM_NPUS          Override detected Ascend die count (1, 2, 4, or 8)
 #   MODE              turbo (default) | fast | lossless
-#   ADABSA_SPARSITY   Fallback AdaBSA 2D sparsity (default: 0.85 turbo / 0.87 fast)
+#   ADABSA_SPARSITY   Fallback AdaBSA 2D sparsity (default: 0.85)
 #   ADABSA_STRIDE     AdaBSA 2D block-estimate stride (MUST stay 8; stride=16 hits MindIE-SD OOB)
 #   ADABSA_END_STEP   AdaBSA 2D final dense step count (default: 0)
 #   TEXT_ENC_INT8     1 to also quantize text_encoder to INT8 (default: 0)
@@ -163,8 +165,8 @@ export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-3600}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-600}"
 
 # Critical: keep ASCEND_LAUNCH_BLOCKING and CPU_AFFINITY_CONF UNSET!
-# CPU_AFFINITY_CONF=1 restricts APIServer's 16-thread PNG + 16-thread pybase64
-# thread pools to a subset of ARM cores (+150-200ms regression per 4096x4096 image).
+# CPU_AFFINITY_CONF=1 restricts APIServer's 16-thread PNG + pybase64 worker pool
+# to a subset of ARM cores (+150-200ms regression per 4096x4096 image).
 unset ASCEND_LAUNCH_BLOCKING
 unset CPU_AFFINITY_CONF
 
@@ -173,16 +175,22 @@ export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
 export ACLNN_CACHE_LIMIT="${ACLNN_CACHE_LIMIT:-10000}"
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-256}"
 
-# Shared 100% lossless kernel & VAE optimizations across turbo / fast / lossless modes
+# Shared 100% lossless kernel, comm, VAE, and serving optimizations across all modes
 export MINDIE_SD_FA_TYPE="${MINDIE_SD_FA_TYPE:-ascend_laser_attention}"
 export VLLM_OMNI_H3_BLOCK_BOUNDARY_FUSE="${VLLM_OMNI_H3_BLOCK_BOUNDARY_FUSE:-1}"
+export VLLM_OMNI_NPU_A2A_ROPE_OVERLAP="${VLLM_OMNI_NPU_A2A_ROPE_OVERLAP:-2}"
 export VLLM_OMNI_NPU_MOD_MASKLESS="${VLLM_OMNI_NPU_MOD_MASKLESS:-1}"
 export VLLM_OMNI_NPU_MOD_MULTIROW="${VLLM_OMNI_NPU_MOD_MULTIROW:-8}"
 export VLLM_OMNI_NPU_ROPE_INPLACE="${VLLM_OMNI_NPU_ROPE_INPLACE:-1}"
 export VLLM_OMNI_NPU_TRITON_QK_ROPE="${VLLM_OMNI_NPU_TRITON_QK_ROPE:-0}"
 export VLLM_OMNI_VAE_NPU_FUSED="${VLLM_OMNI_VAE_NPU_FUSED:-1}"
 export VLLM_OMNI_VAE_NPU_FA="${VLLM_OMNI_VAE_NPU_FA:-1}"
-export VLLM_OMNI_VAE_TILE_BATCH="${VLLM_OMNI_VAE_TILE_BATCH:-32}"
+export VLLM_OMNI_VAE_NPU_NZ="${VLLM_OMNI_VAE_NPU_NZ:-1}"
+export VLLM_OMNI_VAE_TILE_BATCH="${VLLM_OMNI_VAE_TILE_BATCH:-37}"
+export VLLM_OMNI_VAE_DTYPE="${VLLM_OMNI_VAE_DTYPE:-bf16}"
+export VLLM_OMNI_IMAGE_STREAM_JSON="${VLLM_OMNI_IMAGE_STREAM_JSON:-1}"
+export VLLM_OMNI_SHM_PIL_IPC="${VLLM_OMNI_SHM_PIL_IPC:-0}"
+export VLLM_OMNI_PNG_THREADS="${VLLM_OMNI_PNG_THREADS:-16}"
 
 # --- 5. Topology & mode selection (auto-scales cleanly for 1 / 2 / 4 / 8 A3 dies) ---
 EXTRA_FLAGS=()
@@ -192,7 +200,6 @@ if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
   # Lock stride=8: MindIE-SD sparse_block_estimate.h hardcodes 16=sparseSize/8.
   # Lock ADABSA_2D=1: disabling 2D spatial locality degrades 4K sharpness by 37-47%.
   ADABSA_STRIDE="${ADABSA_STRIDE:-8}"
-  ADABSA_START_STEP="${ADABSA_START_STEP:-1}"
   ADABSA_END_STEP="${ADABSA_END_STEP:-0}"
   TEXT_ENC_INT8="${TEXT_ENC_INT8:-0}"
   OVERLAP_CHUNKS="${OVERLAP_CHUNKS:-0}"
@@ -202,24 +209,35 @@ if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
   export VLLM_OMNI_ADABSA_STRIDE="${ADABSA_STRIDE}"
   export VLLM_OMNI_ADABSA_PIN_TEXT="${VLLM_OMNI_ADABSA_PIN_TEXT:-1}"
   export VLLM_OMNI_ADABSA_PIN_TEXT_ROWS="${VLLM_OMNI_ADABSA_PIN_TEXT_ROWS:-1}"
-  export VLLM_OMNI_ADABSA_MASK_REUSE="${VLLM_OMNI_ADABSA_MASK_REUSE:-1,3}"
+  export VLLM_OMNI_ADABSA_GLOBAL_2D="${VLLM_OMNI_ADABSA_GLOBAL_2D:-1}"
+  export VLLM_OMNI_ADABSA_BSND="${VLLM_OMNI_ADABSA_BSND:-1}"
   export VLLM_OMNI_H3_CACHE_QUANT="${VLLM_OMNI_H3_CACHE_QUANT:-none}"
   export VLLM_OMNI_NPU_INT8_NZ="${VLLM_OMNI_NPU_INT8_NZ:-1}"
   export VLLM_OMNI_NPU_INT8_NZ_LAYOUT="${VLLM_OMNI_NPU_INT8_NZ_LAYOUT:-nk_t}"
   export VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS="${OVERLAP_CHUNKS}"
 
   if [[ "${MODE}" == "turbo" ]]; then
-    # Locked Round 2 Competition Champion (R2-Exp3):
-    # Step-5-fresh L0..20 ATTN_CACHE only (all 300 MLPs, 300 AdaLN gates, L21..49, Steps 0/1/3/5 fresh)
+    # Locked Round 3 Final Competition Champion (R3-Exp2c + pipeline/09 v2):
+    # Step-0 Hybrid (L0..5 & L45..49 dense LaserAttn, L6..44 AdaBSA 0.75) +
+    # Layer-Differentiated Sparsity (L0..20=0.90/0.88, L21..49=0.85 crisp) +
+    # Layer-Diff Mask Reuse ("0-21:1;21-50:1,3") + Step-5-fresh L0..20 ATTN_CACHE
+    # ("2:0-18,4:0-21") with ZERO FFN_CACHE (all 300 MLPs & L21..49 100% fresh).
+    ADABSA_START_STEP="${ADABSA_START_STEP:-0}"
     ADABSA_SPARSITY="${ADABSA_SPARSITY:-0.85}"
+    export VLLM_OMNI_ADABSA_LAYER_SPARSITY="${VLLM_OMNI_ADABSA_LAYER_SPARSITY:-0:6-45=0.75;1-4:0-21=0.90,21-50=0.85;5:0-21=0.88,21-50=0.85}"
+    export VLLM_OMNI_ADABSA_MASK_REUSE="${VLLM_OMNI_ADABSA_MASK_REUSE:-0-21:1;21-50:1,3}"
+    export VLLM_OMNI_ADABSA_STEP_SPARSITIES="${VLLM_OMNI_ADABSA_STEP_SPARSITIES:-0.0,0.85,0.85,0.85,0.85,0.85}"
+    export VLLM_OMNI_H3_ATTN_CACHE="${VLLM_OMNI_H3_ATTN_CACHE:-2:0-18,4:0-21}"
+    unset VLLM_OMNI_H3_FFN_CACHE VLLM_OMNI_H3_BLOCK_CACHE
+  else
+    # Conservative Round 3 lossless-attention preset (R3-Exp1b + pipeline/09 v2):
+    # 100% dense Step-0 + uniform 0.85/0.86 AdaBSA + ATTN_CACHE="2:0-14,4:0-21".
+    ADABSA_START_STEP="${ADABSA_START_STEP:-1}"
+    ADABSA_SPARSITY="${ADABSA_SPARSITY:-0.85}"
+    unset VLLM_OMNI_ADABSA_LAYER_SPARSITY VLLM_OMNI_H3_FFN_CACHE VLLM_OMNI_H3_BLOCK_CACHE
+    export VLLM_OMNI_ADABSA_MASK_REUSE="${VLLM_OMNI_ADABSA_MASK_REUSE:-1,3}"
     export VLLM_OMNI_ADABSA_STEP_SPARSITIES="${VLLM_OMNI_ADABSA_STEP_SPARSITIES:-0.0,0.85,0.85,0.86,0.86,0.86}"
     export VLLM_OMNI_H3_ATTN_CACHE="${VLLM_OMNI_H3_ATTN_CACHE:-2:0-14,4:0-21}"
-  else
-    # Optional sub-8s speed preset (R2-Exp8): 7.884s (3.14x), 99.69% bilingual CLIP
-    ADABSA_SPARSITY="${ADABSA_SPARSITY:-0.87}"
-    export VLLM_OMNI_ADABSA_STEP_SPARSITIES="${VLLM_OMNI_ADABSA_STEP_SPARSITIES:-0.0,0.87,0.87,0.88,0.88,0.88}"
-    export VLLM_OMNI_H3_ATTN_CACHE="${VLLM_OMNI_H3_ATTN_CACHE:-2:0-18,3:18-29+48-50,4:0-18}"
-    export VLLM_OMNI_H3_FFN_CACHE="${VLLM_OMNI_H3_FFN_CACHE:-3:0-8+11+13+49}"
   fi
 
   if [[ "${OVERLAP_CHUNKS}" -gt 0 ]]; then
@@ -262,7 +280,7 @@ if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
   fi
 
 elif [[ "${MODE}" == "lossless" ]]; then
-  unset VLLM_OMNI_H3_BLOCK_CACHE VLLM_OMNI_H3_ATTN_CACHE VLLM_OMNI_H3_FFN_CACHE
+  unset VLLM_OMNI_H3_BLOCK_CACHE VLLM_OMNI_H3_ATTN_CACHE VLLM_OMNI_H3_FFN_CACHE VLLM_OMNI_ADABSA_LAYER_SPARSITY
   export VLLM_OMNI_NPU_BF16_NZ="${VLLM_OMNI_NPU_BF16_NZ:-1}"
   export VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS="${OVERLAP_CHUNKS:-0}"
 
@@ -304,8 +322,9 @@ echo "=== MiniMax-H3-Image Ascend A3 Launch ==="
 echo "MODE=${MODE} NPUS=${NPUS} TP=${TP_SIZE} USP=${USP_SIZE} TEXT_ENC_TP=${TE_TP_SIZE} PORT=${PORT}"
 echo "MODEL_PATH=${MODEL_PATH}"
 if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
-  echo "ADABSA_2D=${VLLM_OMNI_ADABSA_2D} STRIDE=${VLLM_OMNI_ADABSA_STRIDE} PIN_TEXT=${VLLM_OMNI_ADABSA_PIN_TEXT}/${VLLM_OMNI_ADABSA_PIN_TEXT_ROWS} MASK_REUSE=${VLLM_OMNI_ADABSA_MASK_REUSE} STEP_SPARSITIES=${VLLM_OMNI_ADABSA_STEP_SPARSITIES}"
-  echo "ATTN_CACHE=${VLLM_OMNI_H3_ATTN_CACHE:-none} FFN_CACHE=${VLLM_OMNI_H3_FFN_CACHE:-none} CACHE_QUANT=${VLLM_OMNI_H3_CACHE_QUANT} MOD_MASKLESS=${VLLM_OMNI_NPU_MOD_MASKLESS} OVERLAP=${VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS}"
+  echo "ADABSA_2D=${VLLM_OMNI_ADABSA_2D} GLOBAL_2D=${VLLM_OMNI_ADABSA_GLOBAL_2D} BSND=${VLLM_OMNI_ADABSA_BSND} STRIDE=${VLLM_OMNI_ADABSA_STRIDE} PIN_TEXT=${VLLM_OMNI_ADABSA_PIN_TEXT}/${VLLM_OMNI_ADABSA_PIN_TEXT_ROWS}"
+  echo "LAYER_SPARSITY=${VLLM_OMNI_ADABSA_LAYER_SPARSITY:-none} MASK_REUSE=${VLLM_OMNI_ADABSA_MASK_REUSE} STEP_SPARSITIES=${VLLM_OMNI_ADABSA_STEP_SPARSITIES}"
+  echo "ATTN_CACHE=${VLLM_OMNI_H3_ATTN_CACHE:-none} CACHE_QUANT=${VLLM_OMNI_H3_CACHE_QUANT} A2A_ROPE=${VLLM_OMNI_NPU_A2A_ROPE_OVERLAP} MOD_MASKLESS=${VLLM_OMNI_NPU_MOD_MASKLESS} VAE_NZ=${VLLM_OMNI_VAE_NPU_NZ}/B${VLLM_OMNI_VAE_TILE_BATCH} STREAM_JSON=${VLLM_OMNI_IMAGE_STREAM_JSON}"
 fi
 echo "CMD: ${CMD[*]}"
 
