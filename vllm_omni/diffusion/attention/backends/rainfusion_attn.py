@@ -73,6 +73,113 @@ def _parse_int_set(raw: str) -> frozenset[int]:
     return frozenset(vals)
 
 
+def _expand_step_spec(spec: str) -> list[int]:
+    spec = spec.strip()
+    if spec == "*":
+        return list(range(32))
+    out: list[int] = []
+    for tok in spec.split("+"):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            out.extend(range(int(a), int(b) + 1))  # inclusive step range
+        else:
+            out.append(int(tok))
+    return out
+
+
+def _expand_layer_spec(spec: str) -> list[int]:
+    spec = spec.strip()
+    if spec == "*":
+        return list(range(128))
+    out: list[int] = []
+    for tok in spec.split("+"):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            out.extend(range(int(a), int(b)))  # half-open [a, b), matching ATTN_CACHE
+        else:
+            out.append(int(tok))
+    return out
+
+
+@functools.lru_cache(maxsize=32)
+def _parse_layer_sparsity_table(raw: str) -> dict[int, tuple[float, dict[int, float]]]:
+    """Parse VLLM_OMNI_ADABSA_LAYER_SPARSITY into step -> (default_sp, {layer_idx: sp}).
+
+    Example: '0:8-44=0.72;1-4:0-21=0.90,21-50=0.85;5:0-21=0.88,21-50=0.84'
+    Steps listed default unlisted layers to 0.0 (dense LaserAttn) unless '*' is set.
+    Steps not listed return None on lookup and fall back to STEP_SPARSITIES / config.
+    """
+    table: dict[int, tuple[float, dict[int, float]]] = {}
+    for seg in raw.split(";"):
+        seg = seg.strip()
+        if not seg or ":" not in seg:
+            continue
+        st_spec, body = seg.split(":", 1)
+        for st in _expand_step_spec(st_spec):
+            default_val, lmap = table.get(st, (0.0, {}))
+            lmap = dict(lmap)
+            for item in body.split(","):
+                item = item.strip()
+                if not item or "=" not in item:
+                    continue
+                lspec, vstr = item.split("=", 1)
+                val = float(vstr.strip())
+                if lspec.strip() == "*":
+                    default_val = val
+                else:
+                    for li in _expand_layer_spec(lspec):
+                        lmap[li] = val
+            table[st] = (default_val, lmap)
+    return table
+
+
+def _lookup_layer_sparsity(raw: str, step_idx: int, layer_idx: int | None) -> float | None:
+    table = _parse_layer_sparsity_table(raw)
+    entry = table.get(step_idx)
+    if entry is None:
+        return None
+    default_val, lmap = entry
+    if layer_idx is not None and layer_idx in lmap:
+        return lmap[layer_idx]
+    return default_val
+
+
+@functools.lru_cache(maxsize=32)
+def _parse_mask_reuse_spec(raw: str) -> tuple[frozenset[int], dict[int, frozenset[int]]]:
+    """Parse VLLM_OMNI_ADABSA_MASK_REUSE: flat ('1,3') or layer-grouped ('0-21:1;21-50:1,3')."""
+    if ":" not in raw:
+        return _parse_int_set(raw), {}
+    default_set: frozenset[int] = frozenset()
+    lmap: dict[int, frozenset[int]] = {}
+    for seg in raw.split(";"):
+        seg = seg.strip()
+        if not seg or ":" not in seg:
+            continue
+        lspec, st_csv = seg.split(":", 1)
+        rset = _parse_int_set(st_csv)
+        if lspec.strip() == "*":
+            default_set = rset
+        else:
+            for li in _expand_layer_spec(lspec):
+                lmap[li] = rset
+    return default_set, lmap
+
+
+def _is_adabsa_pre_permuted() -> bool:
+    try:
+        from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_is_adabsa_pre_permuted
+
+        return bool(minimax_h3_is_adabsa_pre_permuted())
+    except Exception:
+        return False
+
+
 def _span_shape(span: dict[str, object]) -> tuple[int, int, int]:
     raw = span.get("latent_shape") or span.get("latent_grid")
     if raw is None:
@@ -520,8 +627,17 @@ class RainFusionAttentionImpl(AttentionImpl):
         if is_forward_context_available():
             step_idx = get_forward_context().denoise_step_idx
             total_steps = get_forward_context().total_denoise_steps
+        layer_sp_raw = os.getenv("VLLM_OMNI_ADABSA_LAYER_SPARSITY", "").strip()
+        layer_sp_override = (
+            _lookup_layer_sparsity(layer_sp_raw, step_idx, self.layer_idx)
+            if (layer_sp_raw and step_idx is not None)
+            else None
+        )
         step_sched_raw = os.getenv("VLLM_OMNI_ADABSA_STEP_SPARSITIES", "").strip()
-        if step_sched_raw and step_idx is not None:
+        if layer_sp_override is not None:
+            if layer_sp_override <= 0.0:
+                return None
+        elif step_sched_raw and step_idx is not None:
             sched = _parse_float_schedule(step_sched_raw)
             if sched:
                 eff_sp = sched[step_idx] if step_idx < len(sched) else sched[-1]
@@ -847,11 +963,20 @@ class RainFusionAttentionImpl(AttentionImpl):
 
             step_idx = get_forward_context().denoise_step_idx if is_forward_context_available() else None
             eff_sparsity = self.rainfusion.sparsity
-            step_sched_raw = os.getenv("VLLM_OMNI_ADABSA_STEP_SPARSITIES", "").strip()
-            if step_sched_raw and step_idx is not None:
-                sched = _parse_float_schedule(step_sched_raw)
-                if sched:
-                    eff_sparsity = sched[step_idx] if step_idx < len(sched) else sched[-1]
+            layer_sp_raw = os.getenv("VLLM_OMNI_ADABSA_LAYER_SPARSITY", "").strip()
+            layer_sp_override = (
+                _lookup_layer_sparsity(layer_sp_raw, step_idx, self.layer_idx)
+                if (layer_sp_raw and step_idx is not None)
+                else None
+            )
+            if layer_sp_override is not None:
+                eff_sparsity = layer_sp_override
+            else:
+                step_sched_raw = os.getenv("VLLM_OMNI_ADABSA_STEP_SPARSITIES", "").strip()
+                if step_sched_raw and step_idx is not None:
+                    sched = _parse_float_schedule(step_sched_raw)
+                    if sched:
+                        eff_sparsity = sched[step_idx] if step_idx < len(sched) else sched[-1]
 
             cdf_threshold = float(os.getenv("VLLM_OMNI_ADABSA_CDF", "1.0"))
             step_cdf_raw = os.getenv("VLLM_OMNI_ADABSA_STEP_CDFS", "").strip()
@@ -877,7 +1002,104 @@ class RainFusionAttentionImpl(AttentionImpl):
             num_blocks = math.ceil(seq_len / _BLOCK_SIZE)
             n_txt_blocks = min(num_blocks, math.ceil(prefix_len / _BLOCK_SIZE)) if prefix_len > 0 else 0
 
-            use_2d = os.getenv("VLLM_OMNI_ADABSA_2D", "0") == "1"
+            # If _denoise() globally pre-permuted T2I visual tokens once before Step 0,
+            # tokens are ALREADY in exact 2D tile order -> skip per-layer gather/scatter!
+            pre_permuted_2d = _is_adabsa_pre_permuted()
+            use_2d = (os.getenv("VLLM_OMNI_ADABSA_2D", "0") == "1") and not pre_permuted_2d
+            use_fp16_ada = os.getenv("VLLM_OMNI_ADABSA_FP16", "0") == "1" and q.dtype == torch.bfloat16
+
+            # Native BSND ada_block_sparse_attention (bit-exact cos=1.0, max_diff=0.0 when fed
+            # clean BNSD smask/sct; avoids MindIE-SD sparse_block_estimate.h:1006 BSH/BSND bug):
+            # - Reuse steps: ZERO transposes on Q, K, V, or Output!
+            # - Refresh steps: ONLY 2 transposes (Q, K for BNSD estimate), 0 V/Output transpose!
+            use_native_bsnd = (
+                not use_2d
+                and not use_fp16_ada
+                and os.getenv("VLLM_OMNI_ADABSA_BSND", "1") != "0"
+            )
+
+            # Resolve cross-step AdaBSA mask cache first so native BSND reuse steps skip Q/K transposes!
+            mask_reuse_raw = os.getenv("VLLM_OMNI_ADABSA_MASK_REUSE", "").strip()
+            smask = None
+            sct = None
+            mask_cache_key = (seq_len, head_num, n_txt_blocks, str(q.device))
+            chunk_idx = 0
+            mask_cache: dict[int, tuple] | None = None
+            refresh_steps: frozenset[int] = frozenset()
+            if mask_reuse_raw and step_idx is not None:
+                overlap_chunks = int(os.getenv("VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS", "0") or "0")
+                if overlap_chunks > 1:
+                    if getattr(self, "_adabsa_last_step", None) == step_idx:
+                        chunk_idx = (getattr(self, "_adabsa_chunk_idx", 0) + 1) % overlap_chunks
+                    else:
+                        chunk_idx = 0
+                else:
+                    chunk_idx = 0
+                self._adabsa_last_step = step_idx
+                self._adabsa_chunk_idx = chunk_idx
+
+                mask_cache = getattr(self, "_adabsa_mask_cache", None)
+                if not isinstance(mask_cache, dict):
+                    mask_cache = {}
+                    self._adabsa_mask_cache = mask_cache
+                default_rset, layer_rsets = _parse_mask_reuse_spec(mask_reuse_raw)
+                refresh_steps = (
+                    layer_rsets[self.layer_idx]
+                    if (self.layer_idx is not None and self.layer_idx in layer_rsets)
+                    else default_rset
+                )
+                cached_mask = mask_cache.get(chunk_idx)
+                if (
+                    step_idx not in refresh_steps
+                    and cached_mask is not None
+                    and cached_mask[0] < step_idx
+                    and cached_mask[1] == mask_cache_key
+                ):
+                    smask, sct = cached_mask[2], cached_mask[3]
+                elif chunk_idx == 0 and cached_mask is not None and cached_mask[0] >= step_idx:
+                    mask_cache.clear()
+
+            if use_native_bsnd:
+                q_c = q if q.is_contiguous() else q.contiguous()
+                k_c = k if k.is_contiguous() else k.contiguous()
+                v_c = v if v.is_contiguous() else v.contiguous()
+                if smask is None or sct is None:
+                    # Only transpose Q & K for bug-free BNSD sparse_block_estimate; V & Output stay BSND!
+                    smask, sct = get_estimate_mask(
+                        q_c.transpose(1, 2).contiguous(),
+                        k_c.transpose(1, 2).contiguous(),
+                        None,
+                        scale=self.softmax_scale,
+                        head_num=head_num,
+                        is_causal=False,
+                        input_layout="BNSD",
+                        sparsity=eff_sparsity,
+                        cdf_threshold=cdf_threshold,
+                        sparse_size=_BLOCK_SIZE,
+                        stride=stride,
+                    )
+                    if n_txt_blocks > 0 and os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0":
+                        pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
+                        if n_txt_blocks > 1 or pin_rows:
+                            smask[:, :, :, :n_txt_blocks] = 1
+                            if pin_rows:
+                                smask[:, :, :n_txt_blocks, :num_blocks] = 1
+                            sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
+                    if mask_cache is not None and step_idx is not None and (step_idx > 0 or 0 in refresh_steps):
+                        mask_cache[chunk_idx] = (step_idx, mask_cache_key, smask, sct)
+                return ada_block_sparse_attention(
+                    q_c,
+                    k_c,
+                    v_c,
+                    smask,
+                    sct,
+                    scale=self.softmax_scale,
+                    head_num=head_num,
+                    is_causal=False,
+                    input_layout="BSND",
+                    sparse_size=_BLOCK_SIZE,
+                )
+
             inv_2d = None
             if use_2d and video_spans_2d is not None and len(video_spans_2d) == 1:
                 start0 = int(video_spans_2d[0]["start"])
@@ -899,8 +1121,6 @@ class RainFusionAttentionImpl(AttentionImpl):
                             _RF_SINGLE_FRAME_PERM_CACHE.popitem(last=False)
                     else:
                         perm_2d, inv_2d = cached_2d[0], cached_2d[1]
-                    # Single-pass transpose + gather: index_select on transposed view
-                    # produces a contiguous BNSD tensor directly (avoids 3x118MB extra copies).
                     q_bnsd = q.transpose(1, 2).index_select(2, perm_2d)
                     k_bnsd = k.transpose(1, 2).index_select(2, perm_2d)
                     v_bnsd = v.transpose(1, 2).index_select(2, perm_2d)
@@ -913,7 +1133,6 @@ class RainFusionAttentionImpl(AttentionImpl):
                 k_bnsd = k.transpose(1, 2).contiguous()
                 v_bnsd = v.transpose(1, 2).contiguous()
 
-            use_fp16_ada = os.getenv("VLLM_OMNI_ADABSA_FP16", "0") == "1" and q_bnsd.dtype == torch.bfloat16
             eff_scale = self.softmax_scale
             restore_scale = 1.0
             out_dtype = q_bnsd.dtype
@@ -926,44 +1145,6 @@ class RainFusionAttentionImpl(AttentionImpl):
                 v_bnsd = (v_bnsd * inv_in_scale).to(torch.float16)
                 eff_scale = self.softmax_scale * (in_scale * in_scale)
                 restore_scale = in_scale
-
-            # Cross-step AdaBSA mask reuse (opt-in via VLLM_OMNI_ADABSA_MASK_REUSE="1,3,5" refresh steps).
-            # Indexed by per-step chunk call index so Ulysses OVERLAP_CHUNKS=2/4 keeps distinct
-            # masks per head chunk without chunk 1 overwriting chunk 0.
-            mask_reuse_raw = os.getenv("VLLM_OMNI_ADABSA_MASK_REUSE", "").strip()
-            smask = None
-            sct = None
-            mask_cache_key = (seq_len, head_num, n_txt_blocks, str(q.device))
-            chunk_idx = 0
-            mask_cache: dict[int, tuple] | None = None
-            if mask_reuse_raw and step_idx is not None:
-                overlap_chunks = int(os.getenv("VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS", "0") or "0")
-                if overlap_chunks > 1:
-                    if getattr(self, "_adabsa_last_step", None) == step_idx:
-                        chunk_idx = (getattr(self, "_adabsa_chunk_idx", 0) + 1) % overlap_chunks
-                    else:
-                        chunk_idx = 0
-                else:
-                    chunk_idx = 0
-                self._adabsa_last_step = step_idx
-                self._adabsa_chunk_idx = chunk_idx
-
-                mask_cache = getattr(self, "_adabsa_mask_cache", None)
-                if not isinstance(mask_cache, dict):
-                    mask_cache = {}
-                    self._adabsa_mask_cache = mask_cache
-                refresh_steps = _parse_int_set(mask_reuse_raw)
-                cached_mask = mask_cache.get(chunk_idx)
-                if (
-                    step_idx not in refresh_steps
-                    and cached_mask is not None
-                    and cached_mask[0] < step_idx
-                    and cached_mask[1] == mask_cache_key
-                ):
-                    smask, sct = cached_mask[2], cached_mask[3]
-                elif chunk_idx == 0 and cached_mask is not None and cached_mask[0] >= step_idx:
-                    # New request started at an earlier/same step: drop previous request's chunks.
-                    mask_cache.clear()
 
             if smask is None or sct is None:
                 smask, sct = get_estimate_mask(
@@ -979,8 +1160,6 @@ class RainFusionAttentionImpl(AttentionImpl):
                     sparse_size=_BLOCK_SIZE,
                     stride=stride,
                 )
-                # Pin ALL text KV blocks (ceil(prefix_len/128)) and optionally text query rows
-                # so long Chinese/English prompts (>128 tokens) are never pruned by block-sparse attention.
                 if n_txt_blocks > 0 and os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0":
                     pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
                     if n_txt_blocks > 1 or pin_rows:
@@ -988,7 +1167,7 @@ class RainFusionAttentionImpl(AttentionImpl):
                         if pin_rows:
                             smask[:, :, :n_txt_blocks, :num_blocks] = 1
                         sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
-                if mask_cache is not None and step_idx is not None:
+                if mask_cache is not None and step_idx is not None and (step_idx > 0 or 0 in refresh_steps):
                     mask_cache[chunk_idx] = (step_idx, mask_cache_key, smask, sct)
 
             out_bnsd = ada_block_sparse_attention(
@@ -1006,7 +1185,6 @@ class RainFusionAttentionImpl(AttentionImpl):
             if use_fp16_ada:
                 out_bnsd = out_bnsd.to(out_dtype) * restore_scale
             if inv_2d is not None:
-                # Single-pass transpose + inverse gather -> directly contiguous BSND (saves 118MB copy).
                 out_bsnd = out_bnsd.transpose(1, 2).index_select(1, inv_2d)
                 return out_bsnd if out_bsnd.is_contiguous() else out_bsnd.contiguous()
             return out_bnsd.transpose(1, 2).contiguous()

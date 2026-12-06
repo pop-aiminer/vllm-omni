@@ -674,7 +674,8 @@ class MiniMaxH3ImageVAE(nn.Module):
         if _group_world(group)[0] > 1:
             raw = raw.contiguous()
             dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
-        self.prepare_decoder_weights(torch.bfloat16)
+        vae_dtype = torch.float16 if os.getenv("VLLM_OMNI_VAE_DTYPE", "bf16").lower() == "fp16" else torch.bfloat16
+        self.prepare_decoder_weights(vae_dtype)
         decode_tile = self._decode_tile
         if (
             use_cuda_graph
@@ -682,9 +683,9 @@ class MiniMaxH3ImageVAE(nn.Module):
             and raw.device.type == current_omni_platform.device_type
         ):
             if getattr(self, "_decode_graphs", None) is None:
-                self._decode_graphs = _TileGraphs(self._decode_tile, autocast_dtype=torch.bfloat16)
+                self._decode_graphs = _TileGraphs(self._decode_tile, autocast_dtype=vae_dtype)
             decode_tile = self._decode_graphs
-        with torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16):
+        with torch.autocast(device_type=raw.device.type, dtype=vae_dtype):
             if self.decoder_tiling:
                 decoded = self._tiled(raw, decode_tile, latent_in=True, group=group)
             else:
