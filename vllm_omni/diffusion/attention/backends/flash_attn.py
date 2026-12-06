@@ -1467,7 +1467,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
-            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
+            if os.environ.get("MINDIE_SD_FA_TYPE") in ("ascend_laser_attention", "fused_attn_score"):
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
@@ -1717,7 +1717,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
             return None
-        _, seq_k = resolved
+        seq_q, seq_k = resolved
+        used_q = seq_q[0]
         used_k = seq_k[0]  # real document length (first cumulative end)
 
         from mindiesd import attention_forward
@@ -1726,35 +1727,44 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         # selects the op-internal layout and laser only supports BNSD, so do
         # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
         layout = "BNSD"
+        # Slice query to the valid prefix alongside K/V so q_seqlen == kv_seqlen
+        # whenever the packed document is self-attention. Without this, MiniMax-H3
+        # padding causes q_seqlen != kv_seqlen, violating AscendLaserAttention's
+        # self-attention contract and wasting compute on dead padding rows.
+        q_pad = None
+        if used_q < query.shape[1]:
+            query, q_pad = torch.split(query, [used_q, query.shape[1] - used_q], dim=1)
         key = key[:, :used_k]
         value = value[:, :used_k]
 
-        input_scale_raw = extra.get("laser_input_scale")
+        use_laser = os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
+        input_scale_raw = extra.get("laser_input_scale") if use_laser else None
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
             input_scale = float(input_scale_raw)
         else:
             input_scale = 1.0
         preserve_input_range = input_scale > 1
         if preserve_input_range:
-            query = query / input_scale
-            key = key / input_scale
-            value = value / input_scale
+            inv_scale = 1.0 / input_scale
+            query = query * inv_scale
+            key = key * inv_scale
+            value = value * inv_scale
         scale = self.softmax_scale
         if preserve_input_range:
             scale *= input_scale**2
 
-        def _postprocess(out: torch.Tensor) -> torch.Tensor:
-            return out * input_scale if preserve_input_range else out
-
-        return _postprocess(
-            attention_forward(
-                query,
-                key,
-                value,
-                attn_mask=None,
-                opt_mode="manual",
-                op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
-                layout=layout,
-                scale=scale,
-            )
+        out = attention_forward(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            opt_mode="manual",
+            op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
+            layout=layout,
+            scale=scale,
         )
+        if preserve_input_range:
+            out = out * input_scale
+        if q_pad is not None:
+            out = torch.cat([out, q_pad], dim=1)
+        return out

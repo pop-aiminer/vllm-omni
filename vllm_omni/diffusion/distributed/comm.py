@@ -90,6 +90,20 @@ def all_to_all_4D(
         shard_seqlen = seqlen // seq_world_size
         seq_world_size = dist.get_world_size(group)
 
+        if bs == 1:
+            # Fast zero-pre-copy path for bs=1: (1, P*S_local, H_local, D) is already
+            # contiguous along P when viewed as (P, S_local, H_local, D). Avoids a full
+            # transpose+copy before all_to_all_single (bit-exact across all world sizes).
+            input_t = input.contiguous().view(seq_world_size, shard_seqlen, shard_hc, hs)
+            output = torch.empty_like(input_t)
+            if seq_world_size > 1:
+                dist.all_to_all_single(output, input_t, group=group)
+                if use_sync:
+                    current_omni_platform.synchronize()
+            else:
+                output = input_t
+            return output.transpose(0, 1).contiguous().reshape(1, shard_seqlen, hc, hs)
+
         # transpose groups of heads with the seq-len parallel dimension, so that we can scatter them!
         # (bs, seqlen, hc/P, hs) -reshape-> (bs, P, seq_len/P, hc/P, hs) -transpose(0, 3)->
         #  (hc/P, P, seqlen/P, bs, hs) -transpose(0, 1) -> (P, hc/P, seqlen/P, bs, hs)

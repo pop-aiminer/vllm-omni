@@ -40,6 +40,8 @@ per-stream fused path) keep the default.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch.library import Library
@@ -706,35 +708,48 @@ def _eager_qk_norm_rope(
     )
 
 
+def _npu_get_expanded_cos_sin(
+    rope_table: torch.Tensor,
+    rotary_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand half-width cos/sin once per rope_table (freed automatically with rope_table)."""
+    if rope_table.is_inference():
+        version = -1
+    else:
+        try:
+            version = int(rope_table._version)
+        except RuntimeError:
+            version = -1
+    cached = getattr(rope_table, "_npu_cos_sin_cache", None)
+    if cached is not None and cached[0] == rotary_dim and cached[1] == version:
+        return cached[2], cached[3]
+    half = rotary_dim // 2
+    cos = rope_table[..., :half].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2).contiguous()
+    sin = rope_table[..., half:].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2).contiguous()
+    try:
+        rope_table._npu_cos_sin_cache = (rotary_dim, version, cos, sin)
+    except Exception:
+        pass
+    return cos, sin
+
+
 def _npu_apply_rope_table(
     x: torch.Tensor,
     rope_table: torch.Tensor,
     rotary_dim: int,
+    *,
+    cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Apply H3's rotary dimensions through Ascend's fused rotary kernel.
-
-    ``torch_npu.npu_rotary_mul`` takes a 4-D BSND tensor, whereas MiniMax-H3
-    keeps packed activations as ``[tokens, heads, head_dim]``; normalize the
-    3-D layout to BSND and restore it afterwards. The kernel receives the
-    half-width cos/sin values from the packed table; expand them to H3's
-    non-interleaved 96-D rotary layout. The 32 non-rotary head dimensions
-    bypass the kernel.
-    """
+    """Apply H3's rotary dimensions through Ascend's fused rotary kernel."""
     import torch_npu
 
-    half = rotary_dim // 2
-    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
-    cos = rope_table[..., :half]
-    sin = rope_table[..., half:]
-
-    # npu_rotary_mul uses BSND and full rotary-width cos/sin. H3 uses
-    # NeoX/rotated-half ordering, so duplicate rather than interleave the
-    # half-width table along the final dimension.
-    cos = cos.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
-    sin = sin.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
+    x_rot = x[..., :rotary_dim]
+    cos, sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim) if cos_sin is None else cos_sin
     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
-
-    return torch.cat((x_rot, x_pass), dim=-1)
+    if os.getenv("VLLM_OMNI_NPU_ROPE_INPLACE", "0") == "1":
+        x[..., :rotary_dim].copy_(x_rot)
+        return x
+    return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1)
 
 
 def _npu_qk_norm_rope(
@@ -746,14 +761,20 @@ def _npu_qk_norm_rope(
     eps: float,
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Use Ascend RMSNorm and RoPE fused primitives for MiniMax-H3 DiT."""
+    """Use Ascend RMSNorm and RoPE fused primitives (or opt-in Triton-Ascend) for MiniMax-H3 DiT."""
+    if HAS_TRITON and os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "0") == "1":
+        return (
+            _launch_fused_rms_norm_rope(q, q_weight, rope_table, eps),
+            _launch_fused_rms_norm_rope(k, k_weight, rope_table, eps),
+        )
     import torch_npu
 
+    cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
     q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
     k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
     return (
-        _npu_apply_rope_table(q_norm, rope_table, rotary_dim),
-        _npu_apply_rope_table(k_norm, rope_table, rotary_dim),
+        _npu_apply_rope_table(q_norm, rope_table, rotary_dim, cos_sin=cos_sin),
+        _npu_apply_rope_table(k_norm, rope_table, rotary_dim, cos_sin=cos_sin),
     )
 
 

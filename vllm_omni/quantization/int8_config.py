@@ -6,6 +6,7 @@ Supports both online (dynamic) and offline (checkpoint) INT8 quantization
 on CUDA and NPU platforms.
 """
 
+import os
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -508,6 +509,33 @@ class Int8LinearMethod(BaseInt8LinearMethod):
         return output.reshape(*x.shape[:-1], output.shape[-1])
 
 
+def _maybe_cast_npu_int8_nz(
+    qweight_nk: torch.Tensor | None,
+    qweight_kn: torch.Tensor,
+    *,
+    allow_nz: bool = True,
+) -> torch.Tensor:
+    """Optionally cast resident NPU int8 weight to FRACTAL_NZ (format 29).
+
+    Gated on ``VLLM_OMNI_NPU_INT8_NZ=1`` and ``ALLOW_INTERNAL_FORMAT=enable``.
+    ``VLLM_OMNI_NPU_INT8_NZ_LAYOUT`` defaults to ``nk_t`` (cast [N, K] then
+    transpose view, up to 2.09x vs BF16 on Ascend910_9382); ``kn`` casts [K, N].
+    """
+    if (
+        not allow_nz
+        or os.getenv("VLLM_OMNI_NPU_INT8_NZ", "0") != "1"
+        or qweight_kn.device.type != "npu"
+        or torch_npu is None
+    ):
+        return qweight_kn
+    if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"enable":
+        return qweight_kn
+    layout = os.getenv("VLLM_OMNI_NPU_INT8_NZ_LAYOUT", "nk_t").lower()
+    if layout == "nk_t" and qweight_nk is not None and qweight_nk.device.type == "npu":
+        return torch_npu.npu_format_cast(qweight_nk.contiguous(), 29).t()
+    return torch_npu.npu_format_cast(qweight_kn, 29)
+
+
 class NPUInt8LinearMethod(BaseInt8LinearMethod):
     """
     NPU Linear method for Int8
@@ -526,7 +554,9 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         super().create_weights(layer, *args, **kwargs)
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        layer.weight.data = layer.weight.data.t().contiguous()
+        w_nk = layer.weight.data
+        w_kn = w_nk.t().contiguous()
+        layer.weight.data = _maybe_cast_npu_int8_nz(w_nk, w_kn, allow_nz=True)
         layer.weight_scale.data = layer.weight_scale.data.squeeze()
         layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
@@ -619,9 +649,19 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
             initialize_single_dummy_weight(layer.weight)
 
         weight = layer.weight
-        qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
-
-        qweight = qweight.t().contiguous()
+        orig_device = weight.device
+        if orig_device.type != "npu":
+            npu_dev = torch.device("npu", torch.npu.current_device())
+            qweight_nk, weight_scale = torch_npu.npu_dynamic_quant(weight.to(npu_dev))
+            qweight = qweight_nk.t().contiguous().to(orig_device)
+            weight_scale = weight_scale.to(orig_device)
+        else:
+            qweight_nk, weight_scale = torch_npu.npu_dynamic_quant(weight)
+            qweight = _maybe_cast_npu_int8_nz(
+                qweight_nk,
+                qweight_nk.t().contiguous(),
+                allow_nz=not self._offload_after_quant,
+            )
 
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)
