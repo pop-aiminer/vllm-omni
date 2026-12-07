@@ -122,7 +122,7 @@ class OmniMsgpackEncoder:
             _PIL_IMAGE_MARKER: True,
             "mode": img.mode,
             "shape": list(arr.shape),
-            "data": arr.tobytes(),
+            "data": memoryview(arr),
         }
 
     def _encode_request_output(self, obj: RequestOutput) -> dict[str, Any]:
@@ -305,6 +305,13 @@ class OmniMsgpackDecoder:
         shape = obj["shape"]
         data = obj["data"]
         arr = np.frombuffer(data, dtype=np.uint8).reshape(shape)
+        if mode in ("L", "RGB", "RGBA"):
+            try:
+                from vllm_omni.entrypoints.openai.image_api_utils import LazyArrayImage
+
+                return LazyArrayImage(arr, mode=mode)
+            except Exception:
+                pass
         return Image.fromarray(arr, mode=mode)
 
     def _decode_completion_output(self, obj: dict[str, Any]) -> CompletionOutput:

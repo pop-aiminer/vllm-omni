@@ -136,6 +136,8 @@ from vllm_omni.entrypoints.openai.errors import (
 )
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
+    build_image_json_body,
+    build_image_json_chunks,
     encode_image_base64_with_compression,
     encode_image_with_compression,
     parse_size,
@@ -2438,6 +2440,117 @@ def _build_image_generation_response(
     return ImageGenerationResponse(**response_kwargs)
 
 
+async def _iter_response_chunks(chunks: list[bytes]) -> AsyncIterator[bytes]:
+    for chunk in chunks:
+        yield chunk
+
+
+def _build_image_generation_http_response(
+    *,
+    images: list[Image.Image],
+    request: ImageGenerationRequest,
+    stage_durations: Any,
+    peak_memory_mb: Any,
+    response_metrics: Any = None,
+    request_timestamp: float | None = None,
+) -> Response | ImageGenerationResponse | StreamingResponse:
+    """Build and serialize an image generation response without extra 64 MiB copies."""
+    if request.response_format == ResponseFormat.FILE or not images:
+        return _image_json_response(
+            _build_image_generation_response(
+                images=images,
+                request=request,
+                stage_durations=stage_durations,
+                peak_memory_mb=peak_memory_mb,
+                response_metrics=response_metrics,
+            )
+        )
+    try:
+        import orjson
+    except ImportError:
+        return _build_image_generation_response(
+            images=images,
+            request=request,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+            response_metrics=response_metrics,
+        )
+
+    log_timing = os.getenv("VLLM_OMNI_IMAGE_ENCODE_LOG", "0") == "1"
+    t_enter_wall = time.time() if log_timing else 0.0
+    t_enter_perf = time.perf_counter() if log_timing else 0.0
+
+    output_format = _choose_output_format(request.output_format or "png", None)
+    nonce = random_uuid()
+    placeholders = [f"__VLLM_OMNI_B64_SLOT_{idx}_{nonce}__" for idx in range(len(images))]
+    response_kwargs: dict[str, Any] = {
+        "created": int(time.time()),
+        "data": [ImageData(b64_json=token, revised_prompt=None) for token in placeholders],
+        "output_format": output_format,
+        "metrics": _build_image_response_metrics(
+            response_metrics=response_metrics,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+        ),
+    }
+    size = _generated_size_str(images, request.size)
+    if size is not None:
+        response_kwargs["size"] = size
+    template = orjson.dumps(ImageGenerationResponse(**response_kwargs).model_dump(mode="json"))
+    placeholder_bytes = [token.encode("ascii") for token in placeholders]
+
+    use_stream = os.getenv("VLLM_OMNI_IMAGE_STREAM_JSON", "1") != "0"
+    if use_stream:
+        timing_out: dict[str, float] | None = {} if log_timing else None
+        chunks, total_len = build_image_json_chunks(
+            template,
+            placeholder_bytes,
+            images,
+            output_format=output_format,
+            output_compression=request.output_compression,
+            timing_out=timing_out,
+        )
+        if log_timing:
+            wall_pre_ms = (t_enter_wall - request_timestamp) * 1000.0 if request_timestamp is not None else -1.0
+            total_ms = (time.perf_counter() - t_enter_perf) * 1000.0
+            enc_ms = timing_out.get("encode_ms", total_ms) if timing_out else total_ms
+            logger.info(
+                "[ImageEncode] mode=stream wall_pre_ms=%.1f encode_ms=%.1f total_ms=%.1f "
+                "out_bytes=%d chunks=%d threads=%d stage_durations=%s",
+                wall_pre_ms,
+                enc_ms,
+                total_ms,
+                total_len,
+                len(chunks),
+                int(timing_out.get("threads", 0)) if timing_out else 0,
+                stage_durations,
+            )
+        return StreamingResponse(
+            _iter_response_chunks(chunks),
+            media_type="application/json",
+            headers={"content-length": str(total_len)},
+        )
+
+    body = build_image_json_body(
+        template,
+        placeholder_bytes,
+        images,
+        output_format=output_format,
+        output_compression=request.output_compression,
+    )
+    if log_timing:
+        wall_pre_ms = (t_enter_wall - request_timestamp) * 1000.0 if request_timestamp is not None else -1.0
+        total_ms = (time.perf_counter() - t_enter_perf) * 1000.0
+        logger.info(
+            "[ImageEncode] mode=buf wall_pre_ms=%.1f total_ms=%.1f out_bytes=%d stage_durations=%s",
+            wall_pre_ms,
+            total_ms,
+            len(body),
+            stage_durations,
+        )
+    return Response(content=body, media_type="application/json")
+
+
 @router.post(
     "/v1/images/generations",
     dependencies=[Depends(validate_json_request)],
@@ -2660,13 +2773,16 @@ async def generate_images(
         stage_durations = getattr(result, "stage_durations", None)
         peak_memory_mb = getattr(result, "peak_memory_mb", None)
         response_metrics = getattr(result, "metrics", None) if request.return_stage_metrics else None
-        return _image_json_response(
-            _build_image_generation_response(
+        # Offload CPU-heavy PNG + base64 + JSON response encoding off the event
+        # loop so concurrent requests keep feeding the diffusion workers.
+        return await asyncio.to_thread(
+            lambda: _build_image_generation_http_response(
                 images=images,
                 request=request,
                 stage_durations=stage_durations,
                 peak_memory_mb=peak_memory_mb,
                 response_metrics=response_metrics,
+                request_timestamp=request_timestamp,
             )
         )
 

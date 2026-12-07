@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -182,16 +183,36 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
+def _vae_npu_fused_enabled(x: torch.Tensor) -> bool:
+    return x.device.type == "npu" and os.getenv("VLLM_OMNI_VAE_NPU_FUSED", "1") != "0"
+
+
 def _apply_rope(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    cos, sin = cos.to(t.dtype), sin.to(t.dtype)
+    if cos.dtype != t.dtype:
+        cos = cos.to(t.dtype)
+    if sin.dtype != t.dtype:
+        sin = sin.to(t.dtype)
     rot = cos.shape[-1]
     t_rot, t_pass = t[..., :rot], t[..., rot:]
+    if _vae_npu_fused_enabled(t):
+        import torch_npu
+
+        rotated = torch_npu.npu_rotary_mul(t_rot, cos, sin)
+        return torch.cat((rotated, t_pass), dim=-1)
     rotated = t_rot * cos
     rotated.add_(_rotate_half(t_rot) * sin)
     return torch.cat((rotated, t_pass), dim=-1)
 
 
-def _fp32_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _fp32_norm(norm: nn.Module, x: torch.Tensor, *, fallback_weight: torch.Tensor | None = None) -> torch.Tensor:
+    if _vae_npu_fused_enabled(x) and isinstance(norm, nn.RMSNorm):
+        import torch_npu
+
+        weight = norm.weight if norm.weight is not None else fallback_weight
+        if weight is not None:
+            if weight.dtype != x.dtype:
+                weight = weight.to(x.dtype)
+            return torch_npu.npu_rms_norm(x, weight, epsilon=float(norm.eps or 1e-5))[0]
     # The released decoder runs its ViT norms in FP32 and casts back.
     return norm(x.float()).to(x.dtype)
 
@@ -201,19 +222,43 @@ class _Attention(nn.Module):
         super().__init__()
         self.heads = heads
         self.dim_head = dim_head
+        self.scale = dim_head**-0.5
         dim = heads * dim_head
         self.norm_q = nn.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
         self.norm_k = nn.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
         self.to_qkv = nn.Linear(dim, 3 * dim)
         self.to_out = nn.Linear(dim, dim)
+        self._npu_qk_ones: torch.Tensor | None = None
+
+    def _get_npu_qk_ones(self, x: torch.Tensor) -> torch.Tensor:
+        buf = self._npu_qk_ones
+        if buf is None or buf.device != x.device or buf.dtype != x.dtype:
+            buf = torch.ones((self.dim_head,), device=x.device, dtype=x.dtype)
+            self._npu_qk_ones = buf
+        return buf
 
     def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         batch, seq, _ = x.shape
         # Per-head interleaved [q | k | v] layout.
         qkv = self.to_qkv(x).view(batch, seq, self.heads, 3 * self.dim_head)
         q, k, v = torch.chunk(qkv, 3, dim=-1)
-        q = _apply_rope(_fp32_norm(self.norm_q, q), *rope)
-        k = _apply_rope(_fp32_norm(self.norm_k, k), *rope)
+        qk_ones = self._get_npu_qk_ones(q) if _vae_npu_fused_enabled(q) else None
+        q = _apply_rope(_fp32_norm(self.norm_q, q, fallback_weight=qk_ones), *rope)
+        k = _apply_rope(_fp32_norm(self.norm_k, k, fallback_weight=qk_ones), *rope)
+        if _vae_npu_fused_enabled(q) and os.getenv("VLLM_OMNI_VAE_NPU_FA", "0") == "1":
+            import torch_npu
+
+            out = torch_npu.npu_fusion_attention(
+                q,
+                k,
+                v,
+                self.heads,
+                "BSND",
+                scale=self.scale,
+                pre_tockens=2147483647,
+                next_tockens=2147483647,
+            )[0]
+            return self.to_out(out.reshape(batch, seq, -1))
         out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return self.to_out(out.transpose(1, 2).reshape(batch, seq, -1))
 
@@ -226,7 +271,12 @@ class _FeedForward(nn.Module):
         self.w2 = nn.Linear(inner, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
+        w1_out = self.w1(x)
+        if _vae_npu_fused_enabled(w1_out):
+            import torch_npu
+
+            return self.w2(torch_npu.npu_swiglu(w1_out, dim=-1))
+        gate, up = w1_out.chunk(2, dim=-1)
         return self.w2(F.silu(gate).mul_(up))
 
 
@@ -290,13 +340,24 @@ class _ViT2dDecoder(nn.Module):
         num_patches = hidden.shape[1]
         suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
         hidden = torch.cat([hidden, *suffix], dim=1)
-        ids = _token_ids_2d(height, width, x.device, x.dtype)
-        ids = torch.cat([ids, ids.new_zeros(1, hidden.shape[1] - num_patches, 2)], dim=1)
         rope_dtype = (
             torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else hidden.dtype
         )
-        cos, sin = self.pos_embed(ids)
-        rope = (cos.to(rope_dtype), sin.to(rope_dtype))
+        suffix_len = hidden.shape[1] - num_patches
+        rope_cache = getattr(self, "_rope_cache", None)
+        if rope_cache is None:
+            rope_cache = {}
+            self._rope_cache = rope_cache
+        rope_key = (height, width, suffix_len, str(x.device), rope_dtype)
+        rope = rope_cache.get(rope_key)
+        if rope is None:
+            ids = _token_ids_2d(height, width, x.device, x.dtype)
+            ids = torch.cat([ids, ids.new_zeros(1, suffix_len, 2)], dim=1)
+            cos, sin = self.pos_embed(ids)
+            rope = (cos.to(rope_dtype).contiguous(), sin.to(rope_dtype).contiguous())
+            if len(rope_cache) >= 8:
+                rope_cache.pop(next(iter(rope_cache)))
+            rope_cache[rope_key] = rope
         for block in self.transformer_blocks:
             hidden = block(hidden, rope)
         hidden = self.norm_out(hidden)
@@ -343,8 +404,84 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
     return blended
 
 
+def _assemble_tiles_uniform(
+    rows: list[list[torch.Tensor]],
+    yo: int,
+    xo: int,
+) -> torch.Tensor:
+    """Vectorized bit-exact tile assembly for uniform tile sizes and overlaps.
+
+    Eliminates the O(R*C) nested _blend() Python loop (~840 blends / ~6,700
+    small kernel launches for 4096x4096 21x21 tiles) while preserving the exact
+    vertical-then-horizontal linear blending semantics against unmodified
+    neighbor tiles.
+    """
+    n_rows, n_cols = len(rows), len(rows[0])
+    sample = rows[0][0]
+    prefix = sample.shape[:-2]
+    tile_h, tile_w = sample.shape[-2], sample.shape[-1]
+    grid = torch.stack([torch.stack(row, dim=0) for row in rows], dim=0)
+    work = grid.clone()
+    if n_rows > 1 and yo > 0:
+        pos_y = torch.arange(yo, device=sample.device, dtype=sample.dtype)
+        wy_a = (1 - pos_y / yo).view(*([1] * (grid.ndim - 2)), yo, 1)
+        wy_b = (pos_y / yo).view(*([1] * (grid.ndim - 2)), yo, 1)
+        blended_y = grid[:-1, ..., tile_h - yo :, :] * wy_a
+        blended_y.add_(grid[1:, ..., :yo, :] * wy_b)
+        work[1:, ..., :yo, :] = blended_y
+    if n_cols > 1 and xo > 0:
+        pos_x = torch.arange(xo, device=sample.device, dtype=sample.dtype)
+        wx_a = (1 - pos_x / xo).view(*([1] * (grid.ndim - 1)), xo)
+        wx_b = (pos_x / xo).view(*([1] * (grid.ndim - 1)), xo)
+        blended_x = grid[:, :-1, ..., tile_w - xo :] * wx_a
+        blended_x.add_(work[:, 1:, ..., :xo] * wx_b)
+        work[:, 1:, ..., :xo] = blended_x
+
+    sh = tile_h - yo
+    sw = tile_w - xo
+    out_h = (n_rows - 1) * sh + tile_h
+    out_w = (n_cols - 1) * sw + tile_w
+    output = sample.new_empty((*prefix, out_h, out_w))
+    p_len = len(prefix)
+    # Move (R, C) axes next to (H, W) so each quadrant is a single contiguous reshape.
+    if n_rows > 1 and n_cols > 1:
+        tl = work[:-1, :-1, ..., :sh, :sw]
+        perm = (*range(2, 2 + p_len), 0, 2 + p_len, 1, 3 + p_len)
+        output[..., : (n_rows - 1) * sh, : (n_cols - 1) * sw].copy_(
+            tl.permute(perm).reshape(*prefix, (n_rows - 1) * sh, (n_cols - 1) * sw)
+        )
+    if n_rows > 1:
+        right = work[:-1, -1, ..., :sh, :]
+        perm_r = (*range(1, 1 + p_len), 0, 1 + p_len, 2 + p_len)
+        output[..., : (n_rows - 1) * sh, (n_cols - 1) * sw :].copy_(
+            right.permute(perm_r).reshape(*prefix, (n_rows - 1) * sh, tile_w)
+        )
+    if n_cols > 1:
+        bottom = work[-1, :-1, ..., :, :sw]
+        perm_b = (*range(1, 1 + p_len), 1 + p_len, 0, 2 + p_len)
+        output[..., (n_rows - 1) * sh :, : (n_cols - 1) * sw].copy_(
+            bottom.permute(perm_b).reshape(*prefix, tile_h, (n_cols - 1) * sw)
+        )
+    output[..., (n_rows - 1) * sh :, (n_cols - 1) * sw :].copy_(work[-1, -1])
+    return output
+
+
 def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
     last_row, last_col = len(rows) - 1, len(rows[0]) - 1
+    first_shape = rows[0][0].shape
+    tile_h, tile_w = first_shape[-2], first_shape[-1]
+    yo = y_overlap[0] if y_overlap else 0
+    xo = x_overlap[0] if x_overlap else 0
+    if (
+        (last_row > 0 or last_col > 0)
+        and all(o == yo for o in y_overlap)
+        and all(o == xo for o in x_overlap)
+        and 0 <= yo <= tile_h // 2
+        and 0 <= xo <= tile_w // 2
+        and all(tile.shape == first_shape for row in rows for tile in row)
+    ):
+        return _assemble_tiles_uniform(rows, yo, xo)
+
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
     width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
     output = rows[0][0].new_empty((*rows[0][0].shape[:-2], height, width))
@@ -506,7 +643,22 @@ class MiniMaxH3ImageVAE(nn.Module):
                 module.to(dtype)
                 for m in ropes:
                     m.restore_fp32_inv_freq()
+                if hasattr(self.decoder, "_rope_cache"):
+                    self.decoder._rope_cache.clear()
                 self._decode_graphs = None
+        if self.device.type == "npu":
+            # Pre-populate affine-free QK norm gamma buffers outside graph capture.
+            for m in self.decoder.modules():
+                if isinstance(m, _Attention):
+                    m._npu_qk_ones = torch.ones((m.dim_head,), device=self.device, dtype=dtype)
+            if os.getenv("VLLM_OMNI_VAE_NPU_NZ", "0") == "1" and not getattr(self, "_vae_nz_applied", False):
+                import torch_npu
+
+                if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable":
+                    for m in self.decoder.modules():
+                        if isinstance(m, nn.Linear) and m.weight.device.type == "npu" and m.weight.dtype == dtype:
+                            m.weight.data = torch_npu.npu_format_cast(m.weight.data, 29)
+                    self._vae_nz_applied = True
 
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:
@@ -522,7 +674,8 @@ class MiniMaxH3ImageVAE(nn.Module):
         if _group_world(group)[0] > 1:
             raw = raw.contiguous()
             dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
-        self.prepare_decoder_weights(torch.bfloat16)
+        vae_dtype = torch.float16 if os.getenv("VLLM_OMNI_VAE_DTYPE", "bf16").lower() == "fp16" else torch.bfloat16
+        self.prepare_decoder_weights(vae_dtype)
         decode_tile = self._decode_tile
         if (
             use_cuda_graph
@@ -530,9 +683,9 @@ class MiniMaxH3ImageVAE(nn.Module):
             and raw.device.type == current_omni_platform.device_type
         ):
             if getattr(self, "_decode_graphs", None) is None:
-                self._decode_graphs = _TileGraphs(self._decode_tile, autocast_dtype=torch.bfloat16)
+                self._decode_graphs = _TileGraphs(self._decode_tile, autocast_dtype=vae_dtype)
             decode_tile = self._decode_graphs
-        with torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16):
+        with torch.autocast(device_type=raw.device.type, dtype=vae_dtype):
             if self.decoder_tiling:
                 decoded = self._tiled(raw, decode_tile, latent_in=True, group=group)
             else:
@@ -548,14 +701,34 @@ def _group_world(group: Any) -> tuple[int, int]:
     return dist.get_world_size(group), dist.get_rank(group)
 
 
+def _run_local_tiles(tiles: list[torch.Tensor], fn) -> list[torch.Tensor]:
+    if hasattr(fn, "map"):
+        return fn.map(tiles)
+    if not tiles:
+        return []
+    batch_size = int(os.getenv("VLLM_OMNI_VAE_TILE_BATCH", "1") or "1")
+    if (
+        batch_size > 1
+        and tiles[0].device.type == "npu"
+        and tiles[0].shape[0] == 1
+        and all(t.shape == tiles[0].shape for t in tiles)
+    ):
+        outputs: list[torch.Tensor] = []
+        for start in range(0, len(tiles), batch_size):
+            packed = torch.cat(tiles[start : start + batch_size], dim=0)
+            outputs.extend(fn(packed).split(1, dim=0))
+        return outputs
+    return [fn(tile) for tile in tiles]
+
+
 def _run_tiles(tiles: list[torch.Tensor], fn, group: Any) -> list[torch.Tensor]:
     """``[fn(tile) for tile in tiles]``, with tiles assigned round-robin over ``group``."""
     world, rank = _group_world(group)
     if world == 1 or len(tiles) < world:
         # Fewer tiles than ranks: every rank runs the whole grid locally.
-        return fn.map(tiles) if hasattr(fn, "map") else [fn(tile) for tile in tiles]
+        return _run_local_tiles(tiles, fn)
     mine = [tiles[index] for index in range(rank, len(tiles), world)]
-    local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
+    local = _run_local_tiles(mine, fn)
     shape, dtype = local[0].shape, local[0].dtype
     if any(output.shape != shape or output.dtype != dtype for output in local):
         raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
