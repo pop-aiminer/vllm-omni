@@ -24,9 +24,11 @@
 # Key environment overrides:
 #   MODEL_PATH        Path to MiniMax-H3-Image weights (or pass as $1 / --model)
 #   SERVED_MODEL_NAME OpenAI served model name (default: MiniMaxAI/MiniMax-H3-Image)
-#   HOST / PORT       Bind host/port (default: 0.0.0.0 / 18089; or pass --port)
+#   HOST / PORT       Bind host/port (default: 0.0.0.0 / 9098; or pass --port)
 #   NUM_NPUS          Override detected Ascend die count (1, 2, 4, or 8)
 #   MODE              turbo (default) | fast | lossless
+#   AUTO_APPLY_PATCHES 1 to idempotently apply bundled 21 patches before launch (default: 1; skipped on --dry-run)
+#   VLLM_OMNI_REPO    Target vllm-omni repo for auto-patch bootstrap (default: /vllm-workspace/vllm-omni)
 #   ADABSA_SPARSITY   Fallback AdaBSA 2D sparsity (default: 0.85)
 #   ADABSA_STRIDE     AdaBSA 2D block-estimate stride (MUST stay 8; stride=16 hits MindIE-SD OOB)
 #   ADABSA_END_STEP   AdaBSA 2D final dense step count (default: 0)
@@ -109,9 +111,19 @@ MODEL_PATH="${MODEL_PATH:-/home/model_weights/MiniMax-H3-Image}"
 
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-MiniMaxAI/MiniMax-H3-Image}"
 HOST="${HOST:-0.0.0.0}"
-PORT="${PORT:-18089}"
+PORT="${PORT:-9098}"
 MODE="${MODE:-turbo}"
 DRY_RUN="${DRY_RUN:-0}"
+VLLM_BIN="${VLLM_BIN:-vllm}"
+AUTO_APPLY_PATCHES="${AUTO_APPLY_PATCHES:-1}"
+VLLM_OMNI_REPO="${VLLM_OMNI_REPO:-${VLLM_OMNI_DIR:-/vllm-workspace/vllm-omni}}"
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  SCRIPT_PATH="$(readlink -f "${SCRIPT_PATH}" 2>/dev/null || echo "${SCRIPT_PATH}")"
+fi
+SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
+PATCH_SCRIPT="${SCRIPT_DIR}/apply_all_patches.sh"
 
 # --- 3. Auto-detect Ascend NPU die count (supports 1 / 2 / 4 / 8 A3 dies) ---
 detect_npus() {
@@ -301,7 +313,7 @@ else
 fi
 
 CMD=(
-  vllm serve "${MODEL_PATH}" --omni
+  "${VLLM_BIN}" serve "${MODEL_PATH}" --omni
   --host "${HOST}"
   --port "${PORT}"
   --served-model-name "${SERVED_MODEL_NAME}"
@@ -322,6 +334,7 @@ fi
 echo "=== MiniMax-H3-Image Ascend A3 Launch ==="
 echo "MODE=${MODE} NPUS=${NPUS} TP=${TP_SIZE} USP=${USP_SIZE} TEXT_ENC_TP=${TE_TP_SIZE} PORT=${PORT}"
 echo "MODEL_PATH=${MODEL_PATH}"
+echo "AUTO_APPLY_PATCHES=${AUTO_APPLY_PATCHES} VLLM_OMNI_REPO=${VLLM_OMNI_REPO} PATCH_SCRIPT=${PATCH_SCRIPT}"
 if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
   echo "ADABSA_2D=${VLLM_OMNI_ADABSA_2D} GLOBAL_2D=${VLLM_OMNI_ADABSA_GLOBAL_2D} BSND=${VLLM_OMNI_ADABSA_BSND} REFRESH_NPU_BSA=${VLLM_OMNI_ADABSA_REFRESH_NPU_BSA} STRIDE=${VLLM_OMNI_ADABSA_STRIDE} PIN_TEXT=${VLLM_OMNI_ADABSA_PIN_TEXT}/${VLLM_OMNI_ADABSA_PIN_TEXT_ROWS}"
   echo "LAYER_SPARSITY=${VLLM_OMNI_ADABSA_LAYER_SPARSITY:-none} MASK_REUSE=${VLLM_OMNI_ADABSA_MASK_REUSE} STEP_SPARSITIES=${VLLM_OMNI_ADABSA_STEP_SPARSITIES}"
@@ -331,6 +344,16 @@ echo "CMD: ${CMD[*]}"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
   exit 0
+fi
+
+# --- 6. Idempotent 21-patch auto-bootstrap (applies missing patches on fresh eb8b991 containers) ---
+if [[ "${AUTO_APPLY_PATCHES}" == "1" ]]; then
+  if [[ -f "${PATCH_SCRIPT}" && -d "${VLLM_OMNI_REPO}" ]]; then
+    echo "=== Auto-Patch Bootstrap (${PATCH_SCRIPT} --repo ${VLLM_OMNI_REPO} --apply) ==="
+    bash "${PATCH_SCRIPT}" --repo "${VLLM_OMNI_REPO}" --apply
+  else
+    echo "INFO: Skipping auto-patch bootstrap (PATCH_SCRIPT='${PATCH_SCRIPT}', VLLM_OMNI_REPO='${VLLM_OMNI_REPO}')."
+  fi
 fi
 
 exec "${CMD[@]}"

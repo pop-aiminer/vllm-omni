@@ -3,15 +3,19 @@
 # optimization patches (pipeline/01..10 + kernels/01..11) against vLLM-Omni (base eb8b991).
 #
 # Usage:
-#   bash apply_all_patches.sh [--apply|--check|--status|--revert]
+#   bash apply_all_patches.sh [--repo <vllm-omni-dir>] [--apply|--check|--status|--revert]
 #
 # Environment:
-#   VLLM_OMNI_DIR  Target vllm-omni repo root (default: /vllm-workspace/vllm-omni)
+#   VLLM_OMNI_REPO / VLLM_OMNI_DIR  Target vllm-omni repo root (default: /vllm-workspace/vllm-omni)
 
 set -euo pipefail
 
-REPO_DIR="${VLLM_OMNI_DIR:-/vllm-workspace/vllm-omni}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="${VLLM_OMNI_REPO:-${VLLM_OMNI_DIR:-/vllm-workspace/vllm-omni}}"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  SCRIPT_PATH="$(readlink -f "${SCRIPT_PATH}" 2>/dev/null || echo "${SCRIPT_PATH}")"
+fi
+SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
 PATCH_ROOT="${SCRIPT_DIR}/patches"
 
 # Exact verified application order (21 patches on base commit eb8b991):
@@ -43,7 +47,37 @@ ALL_PATCHES=(
   "kernels/11_npu_fused_triton_qk_norm_rope96_and_bsa_refresh.patch"
 )
 
-ACTION="${1:---apply}"
+ACTION="--apply"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo)
+      REPO_DIR="${2:?--repo requires a directory path}"
+      shift 2
+      ;;
+    --repo=*)
+      REPO_DIR="${1#--repo=}"
+      shift
+      ;;
+    --apply|apply|--check|check|--status|status|--revert|revert)
+      ACTION="$1"
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--repo <vllm-omni-dir>] [--apply|--check|--status|--revert]"
+      exit 0
+      ;;
+    *)
+      echo "Usage: $0 [--repo <vllm-omni-dir>] [--apply|--check|--status|--revert]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ ! -d "${REPO_DIR}" ]]; then
+  echo "ERROR: target vllm-omni repo directory does not exist: ${REPO_DIR}" >&2
+  exit 1
+fi
+REPO_DIR="$(cd "${REPO_DIR}" && pwd)"
 
 for rel in "${ALL_PATCHES[@]}"; do
   if [[ ! -f "${PATCH_ROOT}/${rel}" ]]; then
@@ -51,6 +85,16 @@ for rel in "${ALL_PATCHES[@]}"; do
     exit 1
   fi
 done
+
+repo_git_apply() {
+  if [[ -d "${REPO_DIR}/.git" || -f "${REPO_DIR}/.git" ]]; then
+    git -c safe.directory='*' -C "${REPO_DIR}" apply "$@"
+  else
+    local parent_dir
+    parent_dir="$(dirname "${REPO_DIR}")"
+    GIT_CEILING_DIRECTORIES="${parent_dir}" git -c safe.directory='*' -C "${REPO_DIR}" apply "$@"
+  fi
+}
 
 collect_patch_files() {
   local tmp_dir="$1"
@@ -62,13 +106,13 @@ collect_patch_files() {
       cp -p "${REPO_DIR}/${f}" "${tmp_dir}/${f}"
     done < <(grep -E '^(\+\+\+|---) [ab]/' "${p}" | sed -E 's#^(\+\+\+|---) [ab]/##' | sort -u)
   done
-  git -C "${tmp_dir}" init -q
+  git -c safe.directory='*' -C "${tmp_dir}" init -q
 }
 
 case "${ACTION}" in
   --status|status)
     echo "=== Target repo: ${REPO_DIR} ==="
-    git -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || true
+    git -c safe.directory='*' -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || echo "(non-git directory)"
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all21_status.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
@@ -76,9 +120,9 @@ case "${ACTION}" in
     for (( i=${#ALL_PATCHES[@]}-1; i>=0; i-- )); do
       rel="${ALL_PATCHES[$i]}"
       p="${PATCH_ROOT}/${rel}"
-      if git -C "${TMP_DIR}" apply --reverse "${p}" 2>/dev/null; then
+      if git -c safe.directory='*' -C "${TMP_DIR}" apply --reverse "${p}" 2>/dev/null; then
         STATES["${rel}"]="APPLIED"
-      elif git -C "${TMP_DIR}" apply --check "${p}" 2>/dev/null; then
+      elif git -c safe.directory='*' -C "${TMP_DIR}" apply --check "${p}" 2>/dev/null; then
         STATES["${rel}"]="READY"
       else
         STATES["${rel}"]="UNAPPLIED"
@@ -97,7 +141,7 @@ case "${ACTION}" in
     collect_patch_files "${TMP_DIR}"
     for rel in "${ALL_PATCHES[@]}"; do
       echo "[CHECK] ${rel}"
-      git -C "${TMP_DIR}" apply "${PATCH_ROOT}/${rel}"
+      git -c safe.directory='*' -C "${TMP_DIR}" apply "${PATCH_ROOT}/${rel}"
     done
     echo "ALL 21 PATCHES CHECKED CLEANLY."
     ;;
@@ -109,7 +153,7 @@ case "${ACTION}" in
     collect_patch_files "${TMP_DIR}"
     ALL_ALREADY=1
     for (( i=${#ALL_PATCHES[@]}-1; i>=0; i-- )); do
-      if ! git -C "${TMP_DIR}" apply --reverse "${PATCH_ROOT}/${ALL_PATCHES[$i]}" 2>/dev/null; then
+      if ! git -c safe.directory='*' -C "${TMP_DIR}" apply --reverse "${PATCH_ROOT}/${ALL_PATCHES[$i]}" 2>/dev/null; then
         ALL_ALREADY=0
         break
       fi
@@ -120,11 +164,11 @@ case "${ACTION}" in
     fi
     for rel in "${ALL_PATCHES[@]}"; do
       p="${PATCH_ROOT}/${rel}"
-      if git -C "${REPO_DIR}" apply --reverse --check "${p}" 2>/dev/null; then
+      if repo_git_apply --reverse --check "${p}" 2>/dev/null; then
         echo "[SKIP ALREADY APPLIED] ${rel}"
       else
         echo "[APPLY] ${rel}"
-        git -C "${REPO_DIR}" apply "${p}"
+        repo_git_apply "${p}"
       fi
     done
     echo "ALL 21 PATCHES APPLIED CLEANLY."
@@ -134,9 +178,9 @@ case "${ACTION}" in
     for (( i=${#ALL_PATCHES[@]}-1; i>=0; i-- )); do
       rel="${ALL_PATCHES[$i]}"
       p="${PATCH_ROOT}/${rel}"
-      if git -C "${REPO_DIR}" apply --reverse --check "${p}" 2>/dev/null; then
+      if repo_git_apply --reverse --check "${p}" 2>/dev/null; then
         echo "[REVERT] ${rel}"
-        git -C "${REPO_DIR}" apply --reverse "${p}"
+        repo_git_apply --reverse "${p}"
       else
         echo "[SKIP NOT APPLIED] ${rel}"
       fi
@@ -145,7 +189,7 @@ case "${ACTION}" in
     ;;
 
   *)
-    echo "Usage: $0 [--apply|--check|--status|--revert]" >&2
+    echo "Usage: $0 [--repo <vllm-omni-dir>] [--apply|--check|--status|--revert]" >&2
     exit 2
     ;;
 esac

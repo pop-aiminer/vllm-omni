@@ -32,11 +32,11 @@ All competition artifacts are self-contained under `/workspace/work/deliverables
 
 | File / Directory | Description |
 | :--- | :--- |
-| `start.sh` | Production auto-scaling server launcher supporting **1 / 2 / 4 / 8 Ascend A3 dies** (`DP_SIZE=2` on 4/8 dies), official default weights path `/home/model_weights/MiniMax-H3-Image` (auto-falling back to `/workspace/MiniMax-H3-Image`), `MODE=turbo` (default locked Round 4 Champion), `MODE=fast` (conservative lossless-attention preset), `MODE=lossless` (100% BF16), MindIE-SD `ASCEND_CUSTOM_OPP_PATH`, CANN 9.2.1 tuning, and `--port` / `--mode` / `--model` / `--dry-run`. |
+| `start.sh` | Production auto-scaling server launcher supporting **1 / 2 / 4 / 8 Ascend A3 dies** (`DP_SIZE=2` on 4/8 dies), **idempotent automatic 21-patch bootstrap** (`AUTO_APPLY_PATCHES=1` default, targeting `VLLM_OMNI_REPO=/vllm-workspace/vllm-omni`, skipped on `--dry-run`), official default weights path `/home/model_weights/MiniMax-H3-Image` (auto-falling back to `/workspace/MiniMax-H3-Image`), default official port **`9098`**, `MODE=turbo` (default locked Round 4 Champion), `MODE=fast` (conservative lossless-attention preset), `MODE=lossless` (100% BF16), MindIE-SD `ASCEND_CUSTOM_OPP_PATH`, CANN 9.2.1 tuning, and `--port` / `--mode` / `--model` / `--dry-run`. |
 | `README.md` & `readme.me` | Byte-identical engineering report, 21-patch architecture guide, full Round 1–4 experiment ledger, and reproduction instructions. |
 | `benchmark.output` | Complete official 30-prompt `4096×4096` competition benchmark report (`r4_final_30prompts_winner_t16`: `30/30` succeeded, **`7.019 s` mean E2E**, `min 6.944 s`, `stage_0_gen 6.803 s`, `218.376 s` total wall time, **`8.243 img/min` / `494.56 img/hr`**). |
 | `Dockerfile.competition` | Reproducible Docker image definition based on `quay.io/ascend/vllm-omni:minimax-h3-image-a3` that applies and `py_compile`-verifies all **21 patches** across **29 modified/added Python files** at build time. |
-| `apply_all_patches.sh` | Idempotent one-command patch manager (`--apply`, `--check`, `--status`, `--revert`) applying all 21 patches in exact verified order (`pipeline/01..06` → `kernels/01..06` → `pipeline/07` → `kernels/07..09` → `pipeline/08` → `kernels/10` → `pipeline/09` → `pipeline/10` → `kernels/11`; `0` diff vs live benchmarked repo). |
+| `apply_all_patches.sh` | Idempotent one-command patch manager (`--repo <dir>`, `--apply`, `--check`, `--status`, `--revert`; works with or without `.git`) applying all 21 patches in exact verified order (`pipeline/01..06` → `kernels/01..06` → `pipeline/07` → `kernels/07..09` → `pipeline/08` → `kernels/10` → `pipeline/09` → `pipeline/10` → `kernels/11`; `0` diff vs live benchmarked repo). Automatically invoked by `start.sh` when `AUTO_APPLY_PATCHES=1`. |
 | `patches/pipeline/01..10` | 10 modular pipeline, memory-placement, parallelism, async QKV A2A-RoPE direct-to-wire overlap, global 2D permute, selective residual caching, IPC, and fused streaming PNG/base64 serving patches. |
 | `patches/kernels/01..11` | 11 modular Ascend A3 operator, attention (`AscendLaserAttention` + Global-2D native BSND `AdaBSA` + CANN 9.2.1 `npu_block_sparse_attention` refresh), fused Triton `RMSNorm+Partial-96 RoPE`, quantization (`INT8_NZ`/`BF16_NZ`), VAE (`BF16_NZ B=37`), maskless modulation, and zero-precopy reverse collective patches. |
 
@@ -149,28 +149,34 @@ Independent evaluation conducted on CPU (`TORCH_DEVICE_BACKEND_AUTOLOAD=0`) usin
 
 ## 7. Reproduction Guide
 
-### Option A: Apply All 21 Patches Directly Inside Official Ascend A3 Container
+### Option A: One-Command Launch Inside Official Ascend A3 Container (Auto-Bootstrap)
+
+`start.sh` automatically runs `apply_all_patches.sh --repo "${VLLM_OMNI_REPO}" --apply` before launching `vllm serve` (`AUTO_APPLY_PATCHES=1` by default; idempotent skip in `<0.15 s` when all 21 patches are already applied, skipped during `--dry-run`) and binds official default port **`9098`**:
 
 ```bash
-# 1. Verify and apply all 21 patches onto /vllm-workspace/vllm-omni (base commit eb8b991)
+# 1. One-command bootstrap & launch on a fresh or pre-patched eb8b991 container
+#    (auto-applies all 21 patches to /vllm-workspace/vllm-omni, auto-detects
+#    /home/model_weights/MiniMax-H3-Image or /workspace/MiniMax-H3-Image,
+#    and auto-scales across 1/2/4/8 Ascend A3 dies on default PORT=9098):
 cd /workspace/work/deliverables
-bash apply_all_patches.sh --apply
-bash apply_all_patches.sh --status
-
-# 2. Launch the optimized server (auto-detects /home/model_weights/MiniMax-H3-Image
-#    or /workspace/MiniMax-H3-Image, and 1/2/4/8 Ascend A3 dies; default PORT=18089)
 bash start.sh /home/model_weights/MiniMax-H3-Image
+
+# Optional: manually inspect/check patch status beforehand
+bash apply_all_patches.sh --repo /vllm-workspace/vllm-omni --status
 ```
 
 #### Multi-Die Auto-Scaling & Mode Options (`start.sh`)
 
 ```bash
-# Default Round 4 Final Champion (MODE=turbo, 7.019s c=1 / 6.809s c=2 on 2 dies;
+# Default Round 4 Final Champion (MODE=turbo, PORT=9098, 7.019s c=1 / 6.809s c=2 on 2 dies;
 # auto-scales 2->USP2, 4->USP4, 8->USP8):
 bash start.sh /home/model_weights/MiniMax-H3-Image
 
-# Custom port (e.g., official Ascend-SACT port 9098):
-bash start.sh /home/model_weights/MiniMax-H3-Image --port 9098
+# Custom port override (via --port or PORT=...):
+bash start.sh /home/model_weights/MiniMax-H3-Image --port 8000
+
+# Skip auto-patch bootstrap if running against a pre-patched custom checkout:
+AUTO_APPLY_PATCHES=0 bash start.sh /home/model_weights/MiniMax-H3-Image
 
 # Conservative lossless-attention preset (MODE=fast, 100% dense Step-0 + full R4 lossless stack):
 MODE=fast bash start.sh /home/model_weights/MiniMax-H3-Image
@@ -181,7 +187,7 @@ MODE=lossless bash start.sh /home/model_weights/MiniMax-H3-Image
 # High-throughput data-parallel serving on 4 or 8 A3 dies (e.g., 8 dies -> DP=2 x USP=4):
 DP_SIZE=2 bash start.sh /home/model_weights/MiniMax-H3-Image
 
-# Dry-run inspection without touching NPUs:
+# Dry-run inspection without touching NPUs or mutating /vllm-workspace/vllm-omni:
 NUM_NPUS=4 bash start.sh --dry-run
 ```
 
@@ -203,7 +209,7 @@ docker run --rm --net=host --ipc=host --shm-size=16g \
 ```bash
 # 1. Official 30-prompt 4096x4096 benchmark (1 warmup + 30 measured, produces benchmark.output)
 python3 /workspace/work/eval/run_benchmark.py \
-  --base-url http://127.0.0.1:18089 \
+  --base-url http://127.0.0.1:9098 \
   --model MiniMaxAI/MiniMax-H3-Image \
   --prompts /workspace/work/eval/prompts_30.json \
   --num-prompts 30 --warmup 1 --concurrency 1 \
@@ -213,7 +219,7 @@ python3 /workspace/work/eval/run_benchmark.py \
 
 # 2. Official long Chinese 4096x4096 benchmark (zh4k-001 & zh4k-002)
 python3 /workspace/work/eval/run_benchmark.py \
-  --base-url http://127.0.0.1:18089 \
+  --base-url http://127.0.0.1:9098 \
   --model MiniMaxAI/MiniMax-H3-Image \
   --prompts /workspace/work/eval/prompts_zh4k_official.json \
   --num-prompts 2 --warmup 0 --concurrency 1 \
