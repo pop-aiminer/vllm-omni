@@ -23,6 +23,7 @@ Across the full **30-prompt 4096×4096** competition benchmark (`benchmark.outpu
   - **30-Prompt `[EN]` Mean CLIPScore_100 = `30.817`** (`median = 30.504`, `w=2.5` mean `0.7704`, **highest across all 4 rounds**: `+0.272` vs R3, `+0.610` vs R1 while `-2.650 s/img` faster!).
   - **Paired 7-Prompt Bilingual Retention = `102.61%` (`32.645 vs 31.815`, `+0.830`, worst prompt `-0.660`)** — BOTH `[EN]` (**`103.89%`**, `30.870 vs 29.715`) AND `[ZH]` (**`100.04%`**, `37.082 vs 37.065`) beat the official baseline!
   - **4K Laplacian Sharpness = `101.0%` overall** (`[EN] 101.2%`, `[ZH] 100.4%`, `min = 88.7%`), with **32 / 32 visual inspection PASS** and zero blur or artifacts.
+- **Open-Source Community Contributions ([`PR_REPORT.md`](PR_REPORT.md))**: Distilled our general-purpose, 100% lossless Ascend optimizations and upstream bugfixes into **2 live curated upstream PRs** — [`vllm-project/vllm-omni#11783`](https://github.com/vllm-project/vllm-omni/pull/11783) (`DCO: Passed`, Triton-Ascend QK-RoPE + Maskless Modulation, `-453.6 ms/img` lossless) and [`Ascend/MindIE-SD#1046`](https://gitcode.com/Ascend/MindIE-SD/pull/1046) (`ascend-cla/yes` & `docs-ci-pipeline-success` PASSED, fixing 4 still-unfixed AscendC `sparse_block_estimate` UB/tiling bugs + 12 regression tests) — plus **3 additional decoupled, DCO-signed, unit-tested follow-up branches** (`55/55` CPU pytest PASS) ready in [`pop-aiminer/vllm-omni`](https://github.com/pop-aiminer/vllm-omni) for staged submission.
 
 ---
 
@@ -39,6 +40,7 @@ All competition artifacts are self-contained under `/workspace/work/deliverables
 | `apply_all_patches.sh` | Idempotent one-command patch manager (`--repo <dir>`, `--apply`, `--check`, `--status`, `--revert`; works with or without `.git`) applying all 21 patches in exact verified order (`pipeline/01..06` → `kernels/01..06` → `pipeline/07` → `kernels/07..09` → `pipeline/08` → `kernels/10` → `pipeline/09` → `pipeline/10` → `kernels/11`; `0` diff vs live benchmarked repo). Automatically invoked by `start.sh` when `AUTO_APPLY_PATCHES=1`. |
 | `patches/pipeline/01..10` | 10 modular pipeline, memory-placement, parallelism, async QKV A2A-RoPE direct-to-wire overlap, global 2D permute, selective residual caching, IPC, and fused streaming PNG/base64 serving patches. |
 | `patches/kernels/01..11` | 11 modular Ascend A3 operator, attention (`AscendLaserAttention` + Global-2D native BSND `AdaBSA` + CANN 9.2.1 `npu_block_sparse_attention` refresh), fused Triton `RMSNorm+Partial-96 RoPE`, quantization (`INT8_NZ`/`BF16_NZ`), VAE (`BF16_NZ B=37`), maskless modulation, and zero-precopy reverse collective patches. |
+| `PR_REPORT.md` & `pr_report/` | Best Community Contribution Award engineering report linking our **2 live upstream PRs** ([`vllm-project/vllm-omni#11783`](https://github.com/vllm-project/vllm-omni/pull/11783) & [`Ascend/MindIE-SD#1046`](https://gitcode.com/Ascend/MindIE-SD/pull/1046)), 3 staged follow-up `vllm-omni` branches (`pr_report/drafts/`), MindIE-SD AscendC patch & live NPU reproducer (`pr_report/mindiesd/`), and 4K same-prompt visual comparison plates + progression chart (`pr_report/assets/`). |
 
 ---
 
