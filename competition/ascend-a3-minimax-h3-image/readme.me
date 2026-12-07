@@ -1,3 +1,20 @@
+---
+license: apache-2.0
+library_name: diffusers
+pipeline_tag: text-to-image
+language:
+  - en
+  - zh
+base_model:
+  - MiniMaxAI/MiniMax-H3-Image
+tags:
+  - vLLM-Omni
+  - NPU
+  - ascend
+  - torch_npu
+hardware: NPU
+---
+
 # MiniMax-H3-Image Ascend A3 Optimization & Tuning Solution
 
 ## 交付清单 (Deliverables Checklist)
