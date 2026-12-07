@@ -6,6 +6,8 @@ from __future__ import annotations
 import functools
 import inspect
 import math
+import os
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -42,6 +44,115 @@ _INPUT_LAYOUT = "BSND"
 # precise setting because the sparsity knob is the intended perf lever, and on
 # A5 devices the kernel is routed to rf_v3, which overrides this anyway.
 _INNER_PRECISE = 0
+
+# Bounded cache for single-frame (T=1) multi-span permutations so repeated layers
+# and denoising steps do not rebuild identical 2D spatial permutations.
+_RF_SINGLE_FRAME_PERM_CACHE: OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, int]] = (
+    OrderedDict()
+)
+_RF_PERM_CACHE_MAX = 16
+
+
+def _span_shape(span: dict[str, object]) -> tuple[int, int, int]:
+    raw = span.get("latent_shape") or span.get("latent_grid")
+    if raw is None:
+        raise KeyError(f"RainFusion video span missing latent_shape/latent_grid: {span!r}")
+    return tuple(int(x) for x in raw)  # type: ignore[return-value]
+
+
+def _is_single_frame_plan(plan: RainFusionPlan) -> bool:
+    """Return True when all visual spans are single-frame images (T == 1).
+
+    MindIE-SD's stock video mask builders unconditionally pin ``first_frame_blocks``
+    as dense. For single-frame images, frame 0 is 100% of the visual tokens, which
+    collapses effective sparsity to 0% while still paying permutation/pooling cost.
+    """
+    if os.getenv("VLLM_OMNI_RF_PROTECT_FIRST_FRAME", "0") == "1":
+        return False
+    if plan.video_spans is not None:
+        return all(_span_shape(span)[0] == 1 for span in plan.video_spans)
+    if plan.latent_shape is not None and len(plan.latent_shape) >= 1:
+        return int(plan.latent_shape[0]) == 1
+    return False
+
+
+def _clamp_adabsa_stride(stride: int) -> int:
+    """Clamp AdaBSA estimate stride to 8 unless explicitly overridden.
+
+    In upstream MindIE-SD (HEAD ``dbf6fb2``), ``sparse_block_estimate`` requires
+    ``reduceSize = sparseSize / stride >= 16``: when ``stride > 8`` (e.g. ``16``
+    for ``sparseSize = 128``), ``RowSum<half>`` (``sparse_block_estimate.h:666``)
+    truncates ``WholeReduceSum`` ``srcRepStride = reduceSize / 16`` to ``0`` and
+    overflows fixed UB buffers (``maskBuff`` 8 KiB, ``firstReduceBuff`` 20 KiB),
+    producing corrupted masks and ``NaN`` attention outputs.
+    """
+    if stride != 8 and os.getenv("VLLM_OMNI_ADABSA_ALLOW_UNSAFE_STRIDE", "0") != "1":
+        logger.warning_once(
+            "Clamping VLLM_OMNI_ADABSA_STRIDE=%d to 8 (MindIE-SD sparse_block_estimate "
+            "requires sparse_size/stride >= 16 to avoid zero-stride WholeReduceSum and UB overflow).",
+            stride,
+        )
+        return 8
+    return stride
+
+
+def _is_ascend_a5_device() -> bool:
+    """Return True when MindIE-SD reports an Ascend A5 (950) device."""
+    try:
+        from mindiesd.utils.get_platform import is_a5_device
+
+        return bool(is_a5_device())
+    except Exception:
+        return False
+
+
+def _default_single_frame_kernel(precision: str, *, is_a5: bool | None = None) -> str:
+    """Choose the default T=1 sparse kernel (``rf_v3`` on A5/quantized, ``ada_bsa`` on A2/A3 BF16)."""
+    if precision != "bf16":
+        return "rf_v3"
+    if _is_ascend_a5_device() if is_a5 is None else is_a5:
+        return "rf_v3"
+    return "ada_bsa"
+
+
+def _count_prefix_blocks(prefix_len: int, seq_len: int, block_size: int = _BLOCK_SIZE) -> int:
+    """Return the number of leading sparse blocks spanned by ``prefix_len`` tokens."""
+    if prefix_len <= 0 or seq_len <= 0:
+        return 0
+    num_blocks = math.ceil(seq_len / block_size)
+    return min(num_blocks, math.ceil(prefix_len / block_size))
+
+
+def _get_cached_single_frame_permutation(
+    video_spans: tuple[dict[str, object], ...] | list[dict[str, object]],
+    seq_len: int,
+    block_size: int,
+    input_layout: str,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, int]:
+    spans_key = tuple((int(s["start"]), _span_shape(s)) for s in video_spans)
+    key = (spans_key, seq_len, block_size, input_layout, str(device))
+    cached = _RF_SINGLE_FRAME_PERM_CACHE.get(key)
+    if cached is not None:
+        _RF_SINGLE_FRAME_PERM_CACHE.move_to_end(key)
+        return cached
+    from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v2 import (
+        _multi_span_permutation,
+        _normalize_video_spans,
+    )
+
+    norm_input = [{"start": int(s["start"]), "latent_shape": list(_span_shape(s))} for s in video_spans]
+    spans_norm = _normalize_video_spans(norm_input, seq_len)
+    perm, inv, dense_blocks, _first_frame_blocks = _multi_span_permutation(
+        spans_norm, seq_len, block_size, input_layout, device
+    )
+    dense_idx = torch.tensor(sorted(dense_blocks), device=device, dtype=torch.long) if dense_blocks else None
+    num_blocks = math.ceil(seq_len / block_size)
+    entry = (perm, inv, dense_idx, num_blocks)
+    _RF_SINGLE_FRAME_PERM_CACHE[key] = entry
+    if len(_RF_SINGLE_FRAME_PERM_CACHE) > _RF_PERM_CACHE_MAX:
+        _RF_SINGLE_FRAME_PERM_CACHE.popitem(last=False)
+    return entry
 
 _WRONG_PLATFORM = (
     "RAINFUSION_ATTN runs the MindIE-SD rf_v2 kernel and is available on Ascend NPU only. "
@@ -665,36 +776,42 @@ class RainFusionAttentionImpl(AttentionImpl):
         # empty tail when the sequence needs no padding.
         q, q_pad = torch.split(query, [used, query.shape[1] - used], dim=1)
         k, v = key[:, :used], value[:, :used]
-        # Ulysses has already gathered the full sequence onto this rank and split
-        # the heads, so read the head count off the tensor rather than num_heads.
-        common_kwargs: dict[str, object] = {
-            # rf_v2 ignores precision on non-A5 devices. Route all quantized
-            # layouts through rf_v3 and let MindIE validate their block geometry.
-            "sparse_type": "rf_v3" if precision != "bf16" else "rf_v2",
-            "scale": self.softmax_scale,
-            "head_num": query.shape[-2],
-            "input_layout": _INPUT_LAYOUT,
-            "inner_precise": 4 if precision != "bf16" else _INNER_PRECISE,
-            "block_size": _BLOCK_SIZE,
-            "sparsity": self.rainfusion.sparsity,
-            "precision": precision,
-        }
-        if plan.video_spans is not None:
-            out = sparse_attention(
-                q,
-                k,
-                v,
-                video_spans=plan.video_spans,
-                **common_kwargs,
-            )
+        # Single-frame (T=1) image fast path: bypass MindIE-SD's video-oriented
+        # first-frame dense pinning (which yields 0% sparsity for T=1 images)
+        # while keeping dense prefix context + diagonal self-blocks.
+        if _is_single_frame_plan(plan):
+            out = self._forward_sparse_npu_single_frame(q, k, v, plan, precision=precision, extra=extra)
         else:
-            assert plan.prefix_len is not None and plan.latent_shape is not None
-            common_kwargs.update(
-                txt_len=plan.prefix_len,
-                latent_shape_q=plan.latent_shape,
-                latent_shape_k=plan.latent_shape,
-            )
-            out = sparse_attention(q, k, v, **common_kwargs)
+            # Ulysses has already gathered the full sequence onto this rank and split
+            # the heads, so read the head count off the tensor rather than num_heads.
+            common_kwargs: dict[str, object] = {
+                # rf_v2 ignores precision on non-A5 devices. Route all quantized
+                # layouts through rf_v3 and let MindIE validate their block geometry.
+                "sparse_type": "rf_v3" if precision != "bf16" else "rf_v2",
+                "scale": self.softmax_scale,
+                "head_num": query.shape[-2],
+                "input_layout": _INPUT_LAYOUT,
+                "inner_precise": 4 if precision != "bf16" else _INNER_PRECISE,
+                "block_size": _BLOCK_SIZE,
+                "sparsity": self.rainfusion.sparsity,
+                "precision": precision,
+            }
+            if plan.video_spans is not None:
+                out = sparse_attention(
+                    q,
+                    k,
+                    v,
+                    video_spans=plan.video_spans,
+                    **common_kwargs,
+                )
+            else:
+                assert plan.prefix_len is not None and plan.latent_shape is not None
+                common_kwargs.update(
+                    txt_len=plan.prefix_len,
+                    latent_shape_q=plan.latent_shape,
+                    latent_shape_k=plan.latent_shape,
+                )
+                out = sparse_attention(q, k, v, **common_kwargs)
         if used == query.shape[1]:
             return out
         # Only the first ``used`` rows are read back downstream, so the padding
@@ -703,3 +820,300 @@ class RainFusionAttentionImpl(AttentionImpl):
         # always finite values (uninitialized memory could hold NaN bit
         # patterns).
         return torch.cat([out, q_pad], dim=1)
+
+    def _forward_sparse_npu_single_frame(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        plan: RainFusionPlan,
+        *,
+        precision: str,
+        extra: dict[str, Any],
+    ) -> torch.Tensor:
+        head_num = q.shape[-2]
+        seq_len = q.shape[1]
+        kernel = os.getenv("VLLM_OMNI_RF_KERNEL", _default_single_frame_kernel(precision)).lower()
+        keep_diag = os.getenv("VLLM_OMNI_RF_KEEP_DIAG", "1") != "0"
+        use_fp16 = os.getenv("VLLM_OMNI_RF_FP16", "0") == "1"
+        inner_precise_env = os.getenv("VLLM_OMNI_RF_INNER_PRECISE")
+        if inner_precise_env is not None:
+            inner_precise = int(inner_precise_env)
+        else:
+            inner_precise = 1 if use_fp16 else (4 if precision != "bf16" else _INNER_PRECISE)
+        # CANN RainFusionAttention rejects inner_precise != 0 when dtype is BF16 (errno 561103).
+        if kernel == "rf_v2" and not use_fp16 and inner_precise != 0:
+            inner_precise = 0
+
+        logger.info_once(
+            "RAINFUSION_ATTN T=1 single-frame path active: kernel=%s, sparsity=%.2f, "
+            "precision=%s, fp16=%s, inner_precise=%d, keep_diag=%s, used_len=%d.",
+            kernel,
+            self.rainfusion.sparsity,
+            precision,
+            use_fp16,
+            inner_precise,
+            keep_diag,
+            seq_len,
+        )
+
+        if kernel == "ada_bsa":
+            from mindiesd.layers.flash_attn.sparse_flash_attn_ada_bsa import (
+                ada_block_sparse_attention,
+                get_estimate_mask,
+            )
+
+            eff_sparsity = self.rainfusion.sparsity
+            cdf_threshold = float(os.getenv("VLLM_OMNI_ADABSA_CDF", "1.0"))
+            stride = _clamp_adabsa_stride(int(os.getenv("VLLM_OMNI_ADABSA_STRIDE", "8")))
+
+            video_spans_2d = plan.video_spans
+            if video_spans_2d is None and plan.prefix_len is not None and plan.latent_shape is not None:
+                video_spans_2d = ({"start": int(plan.prefix_len), "latent_shape": list(plan.latent_shape)},)
+            prefix_len = (
+                int(video_spans_2d[0]["start"])
+                if (video_spans_2d and len(video_spans_2d) >= 1)
+                else int(plan.prefix_len or 0)
+            )
+            num_blocks = math.ceil(seq_len / _BLOCK_SIZE)
+            n_txt_blocks = _count_prefix_blocks(prefix_len, seq_len, _BLOCK_SIZE)
+
+            use_2d = os.getenv("VLLM_OMNI_ADABSA_2D", "0") == "1"
+            use_native_bsnd = not use_2d and os.getenv("VLLM_OMNI_ADABSA_BSND", "1") != "0"
+
+            if use_native_bsnd:
+                # Lossless BNSD-estimate / native-BSND-attention path:
+                # Pre-dbf6fb2 MindIE-SD wheels omit ``* sizeof(Q_T)`` in BSH/BSND
+                # ``queryCopyParams.srcStride`` (fixed upstream in MindIE-SD dbf6fb2
+                # ``sparse_block_estimate.h:1069``). Running ``get_estimate_mask`` in
+                # BNSD (Q/K only) and feeding the mask into native BSND
+                # ``ada_block_sparse_attention`` is bit-exact (cos=1.0, max_diff=0.0)
+                # across all MindIE-SD builds while eliminating V and Output transposes.
+                q_c = q if q.is_contiguous() else q.contiguous()
+                k_c = k if k.is_contiguous() else k.contiguous()
+                v_c = v if v.is_contiguous() else v.contiguous()
+                q_bnsd_est = q_c.transpose(1, 2).contiguous()
+                k_bnsd_est = k_c.transpose(1, 2).contiguous()
+                smask, sct = get_estimate_mask(
+                    q_bnsd_est,
+                    k_bnsd_est,
+                    None,
+                    scale=self.softmax_scale,
+                    head_num=head_num,
+                    is_causal=False,
+                    input_layout="BNSD",
+                    sparsity=eff_sparsity,
+                    cdf_threshold=cdf_threshold,
+                    sparse_size=_BLOCK_SIZE,
+                    stride=stride,
+                )
+                if n_txt_blocks > 0 and os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0":
+                    pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
+                    if n_txt_blocks > 1 or pin_rows:
+                        smask[:, :, :, :n_txt_blocks] = 1
+                        if pin_rows:
+                            smask[:, :, :n_txt_blocks, :num_blocks] = 1
+                        sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
+
+                # Opt-in CANN 9.2.1 native npu_block_sparse_attention (BNSD, inner_precise=0
+                # required for BF16) when Q/K BNSD are already materialized for mask estimation.
+                refresh_bsa_raw = os.getenv("VLLM_OMNI_ADABSA_REFRESH_NPU_BSA", "0").strip()
+                if refresh_bsa_raw not in ("", "0", "false", "False") and q_c.dtype == torch.bfloat16:
+                    max_sp = 0.80 if refresh_bsa_raw == "1" else float(refresh_bsa_raw)
+                    if eff_sparsity <= max_sp:
+                        import torch_npu
+
+                        out_bnsd, _ = torch_npu.npu_block_sparse_attention(
+                            q_bnsd_est,
+                            k_bnsd_est,
+                            v_c.transpose(1, 2).contiguous(),
+                            smask[:, :, :num_blocks, :num_blocks].to(torch.int8).contiguous(),
+                            [_BLOCK_SIZE, _BLOCK_SIZE],
+                            q_input_layout="BNSD",
+                            kv_input_layout="BNSD",
+                            num_key_value_heads=head_num,
+                            scale_value=self.softmax_scale,
+                            inner_precise=0,
+                            softmax_lse_flag=0,
+                        )
+                        return out_bnsd.transpose(1, 2).contiguous()
+
+                return ada_block_sparse_attention(
+                    q_c,
+                    k_c,
+                    v_c,
+                    smask,
+                    sct,
+                    scale=self.softmax_scale,
+                    head_num=head_num,
+                    is_causal=False,
+                    input_layout="BSND",
+                    sparse_size=_BLOCK_SIZE,
+                )
+
+            inv_2d = None
+            if use_2d and video_spans_2d is not None and len(video_spans_2d) == 1:
+                start0 = int(video_spans_2d[0]["start"])
+                shape0 = _span_shape(video_spans_2d[0])
+                if start0 + math.prod(shape0) == seq_len:
+                    from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v2 import _span_rearranged_indices
+
+                    cache_key = ("ada2d", start0, shape0, seq_len, str(q.device))
+                    cached_2d = _RF_SINGLE_FRAME_PERM_CACHE.get(cache_key)
+                    if cached_2d is None:
+                        prefix_idx = torch.arange(0, start0, device=q.device, dtype=torch.long)
+                        img_idx = _span_rearranged_indices(start0, shape0, _INPUT_LAYOUT, q.device)
+                        perm_2d = torch.cat((prefix_idx, img_idx), dim=0)
+                        inv_2d = torch.empty_like(perm_2d)
+                        inv_2d[perm_2d] = torch.arange(seq_len, device=q.device, dtype=torch.long)
+                        cached_2d = (perm_2d, inv_2d, None, 0)
+                        _RF_SINGLE_FRAME_PERM_CACHE[cache_key] = cached_2d
+                        if len(_RF_SINGLE_FRAME_PERM_CACHE) > _RF_PERM_CACHE_MAX:
+                            _RF_SINGLE_FRAME_PERM_CACHE.popitem(last=False)
+                    else:
+                        perm_2d, inv_2d = cached_2d[0], cached_2d[1]
+                    q_bnsd = q.transpose(1, 2).index_select(2, perm_2d)
+                    k_bnsd = k.transpose(1, 2).index_select(2, perm_2d)
+                    v_bnsd = v.transpose(1, 2).index_select(2, perm_2d)
+                    if not q_bnsd.is_contiguous():
+                        q_bnsd = q_bnsd.contiguous()
+                        k_bnsd = k_bnsd.contiguous()
+                        v_bnsd = v_bnsd.contiguous()
+            if inv_2d is None:
+                q_bnsd = q.transpose(1, 2).contiguous()
+                k_bnsd = k.transpose(1, 2).contiguous()
+                v_bnsd = v.transpose(1, 2).contiguous()
+
+            smask, sct = get_estimate_mask(
+                q_bnsd,
+                k_bnsd,
+                v_bnsd,
+                scale=self.softmax_scale,
+                head_num=head_num,
+                is_causal=False,
+                input_layout="BNSD",
+                sparsity=eff_sparsity,
+                cdf_threshold=cdf_threshold,
+                sparse_size=_BLOCK_SIZE,
+                stride=stride,
+            )
+            if n_txt_blocks > 0 and os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0":
+                pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
+                if n_txt_blocks > 1 or pin_rows:
+                    smask[:, :, :, :n_txt_blocks] = 1
+                    if pin_rows:
+                        smask[:, :, :n_txt_blocks, :num_blocks] = 1
+                    sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
+
+            out_bnsd = ada_block_sparse_attention(
+                q_bnsd,
+                k_bnsd,
+                v_bnsd,
+                smask,
+                sct,
+                scale=self.softmax_scale,
+                head_num=head_num,
+                is_causal=False,
+                input_layout="BNSD",
+                sparse_size=_BLOCK_SIZE,
+            )
+            if inv_2d is not None:
+                out_bsnd = out_bnsd.transpose(1, 2).index_select(1, inv_2d)
+                return out_bsnd if out_bsnd.is_contiguous() else out_bsnd.contiguous()
+            return out_bnsd.transpose(1, 2).contiguous()
+
+        video_spans = plan.video_spans
+        if video_spans is None:
+            assert plan.prefix_len is not None and plan.latent_shape is not None
+            video_spans = ({"start": int(plan.prefix_len), "latent_shape": list(plan.latent_shape)},)
+
+        from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v2 import (
+            _index_sequence,
+            avgpool,
+            get_mask_index,
+            rain_fusion_attention,
+        )
+
+        perm, inv, dense_idx, num_blocks = _get_cached_single_frame_permutation(
+            video_spans, seq_len, _BLOCK_SIZE, _INPUT_LAYOUT, q.device
+        )
+        q_rf = _index_sequence(q, perm, _INPUT_LAYOUT)
+        k_rf = _index_sequence(k, perm, _INPUT_LAYOUT)
+        v_rf = _index_sequence(v, perm, _INPUT_LAYOUT)
+
+        qkv_pool = avgpool(torch.cat((q_rf, k_rf, v_rf), dim=0), _BLOCK_SIZE, _INPUT_LAYOUT)
+        query_pool, key_pool, _ = torch.chunk(qkv_pool, 3, dim=0)
+        # Tie-free FP32 top-k scatter avoids BF16 softmax quantization ties that
+        # inflate effective block density.
+        scores = torch.einsum("blnd,bsnd->bnls", query_pool.float(), key_pool.float()) * self.softmax_scale
+        keep_len = max(1, math.ceil(scores.shape[-1] * (1.0 - self.rainfusion.sparsity)))
+        topk_idx = torch.topk(scores, k=keep_len, dim=-1).indices
+        mask = torch.zeros(scores.shape, dtype=torch.bool, device=scores.device)
+        mask.scatter_(-1, topk_idx, True)
+        if keep_diag:
+            diag = torch.arange(num_blocks, device=mask.device, dtype=torch.long)
+            mask[:, :, diag, diag] = True
+        if dense_idx is not None:
+            mask[:, :, dense_idx, :] = True
+            mask[:, :, :, dense_idx] = True
+
+        if kernel == "rf_v3":
+            from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v3 import bsa_sparse_attention_v3
+
+            if len(video_spans) == 1:
+                shape0 = _span_shape(video_spans[0])
+                if int(video_spans[0]["start"]) + math.prod(shape0) == seq_len:
+                    out, _ = bsa_sparse_attention_v3(
+                        q,
+                        k,
+                        v,
+                        scale=self.softmax_scale,
+                        head_num=head_num,
+                        input_layout=_INPUT_LAYOUT,
+                        txt_len=int(video_spans[0]["start"]),
+                        latent_shape_q=list(shape0),
+                        latent_shape_k=list(shape0),
+                        sparsity=self.rainfusion.sparsity,
+                        block_size=_BLOCK_SIZE,
+                        precision=precision,
+                        inner_precise=inner_precise,
+                        protect_first_frame=False,
+                        cached_mask=mask.to(torch.int8),
+                    )
+                    return out
+
+        select_idx = get_mask_index(mask)[0].transpose(0, 1)
+        select_num_idx = mask[0].transpose(0, 1).sum(dim=-1)
+        actual_seq = [seq_len] * q_rf.shape[0]
+        eff_scale = self.softmax_scale
+        restore_scale = 1.0
+        out_dtype = q_rf.dtype
+        if use_fp16:
+            input_scale_raw = extra.get("laser_input_scale", 256.0)
+            input_scale = (
+                float(input_scale_raw) if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1 else 256.0
+            )
+            inv_scale = 1.0 / input_scale
+            q_rf = (q_rf * inv_scale).to(torch.float16)
+            k_rf = (k_rf * inv_scale).to(torch.float16)
+            v_rf = (v_rf * inv_scale).to(torch.float16)
+            eff_scale = self.softmax_scale * (input_scale**2)
+            restore_scale = input_scale
+
+        out_rf = rain_fusion_attention(
+            q_rf.squeeze(0),
+            k_rf.squeeze(0),
+            v_rf.squeeze(0),
+            scale=eff_scale,
+            head_num=head_num,
+            input_layout="TND",
+            select_idx=select_idx,
+            select_num_idx=select_num_idx,
+            blockshape=[_BLOCK_SIZE, _BLOCK_SIZE],
+            actual_seq_lengths=actual_seq,
+            actual_seq_lengths_kv=actual_seq,
+            inner_precise=inner_precise,
+        ).unsqueeze(0)
+        if use_fp16:
+            out_rf = out_rf.to(out_dtype) * restore_scale
+        return out_rf.index_select(1, inv)
