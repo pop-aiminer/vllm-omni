@@ -30,9 +30,11 @@ VAE decode so peak HBM drops back to zero and requests never leak state):
 
 4. ``VLLM_OMNI_H3_CACHE_PRESET`` — Optional named Sigma-Weighted 1st-Order
    TaylorSeer presets (``t1_safe``, ``t1_med``, ``t1_agg``, ``t1_block``,
-   ``t1_sweet``, ``t1_block_plus``). All presets keep ``L22..49`` and Step 5
-   100% full-compute to preserve 4K sharpness and typography. When set to a
-   non-empty preset name, it takes priority over launcher-default
+   ``t1_sweet``, ``t1_block_plus``, ``t1_r6_step5_attn``, ``t1_r6_wide_block``,
+   ``t1_r6_deep_step5``, ``t1_r6_turbo``, ``t1_r6_max``, ``t1_r6_ultra``). All
+   R6 presets keep ``L0..1`` and ``L24..49`` FFNs (plus ``L32..49`` full blocks)
+   100% full-compute to preserve 4K sharpness and Chinese typography. When set
+   to a non-empty preset name, it takes priority over launcher-default
    ``ATTN_CACHE``/``CACHE_QUANT`` vars.
 
 5. ``VLLM_OMNI_H3_CACHE_QUANT`` — Optional cache tensor compression:
@@ -98,6 +100,61 @@ _CACHE_PRESETS: dict[str, dict[str, str]] = {
     "t1_block_plus": {
         "block": "2:1-12,3:12-22,4:1-12;taylor=0.5;sigma=1;max_alpha=0.85",
         "attn": "4:12-22;taylor=0.5;sigma=1;max_alpha=0.85",
+        "ffn": "",
+        "quant": "int8",
+    },
+    # Round 6 L0..1-protected presets (L0..1 never skipped -> protects Chinese prompt
+    # adherence; L24..49 & Step-5 FFNs on L10..49 stay 100% fresh -> crisp 4K detail):
+    # - t1_r6_step5_attn: t1_block + Step-5 early semantic ATTN 5:2-14 (48 Attn + 24 FFN,
+    #   ALL 50 Step-5 FFNs fresh, 3.14 GiB INT8 on USP=1, zero 3-step skips).
+    "t1_r6_step5_attn": {
+        "block": "2:2-10,3:10-18,4:2-10;taylor=0.5;sigma=1;max_alpha=0.85",
+        "attn": "2:18-22,4:14-22,5:2-14;taylor=0.5;sigma=1;max_alpha=0.85",
+        "ffn": "",
+        "quant": "int8",
+    },
+    # - t1_r6_wide_block: wider L2..19 BLOCK (27 blocks) + expanded ATTN 2:20-24, 4:15-24,
+    #   5:2-15 (53 Attn + 27 FFN, ALL 50 Step-5 FFNs fresh, 3.47 GiB INT8 on USP=1).
+    "t1_r6_wide_block": {
+        "block": "2:2-11,3:11-20,4:2-11;taylor=0.5;sigma=1;max_alpha=0.85",
+        "attn": "2:20-24,4:15-24,5:2-15;taylor=0.5;sigma=1;max_alpha=0.85",
+        "ffn": "",
+        "quant": "int8",
+    },
+    # - t1_r6_deep_step5: BLOCK 2:2-10, 3:10-20, 4:2-10, 5:2-10 (34 full blocks, keeping
+    #   L0..1 & L10..49 100% fresh FFN on Step 5!) + ATTN 2:20-24, 4:14-24, 5:10-14
+    #   (52 Attn + 34 FFN, 2.48 GiB peak INT8 on USP=1, zero 3-step skips).
+    "t1_r6_deep_step5": {
+        "block": "2:2-10,3:10-20,4:2-10,5:2-10;taylor=0.5;sigma=1;max_alpha=0.85",
+        "attn": "2:20-24,4:14-24,5:10-14;taylor=0.5;sigma=1;max_alpha=0.85",
+        "ffn": "",
+        "quant": "int8",
+    },
+    # - t1_r6_turbo: BLOCK 2:2-12, 3:12-22, 4:2-12, 5:2-12 (40 full blocks, keeping
+    #   L0..1 & L12..49 100% fresh FFN on Step 5!) + ATTN 2:22-26, 4:18-26, 5:12-18
+    #   (58 Attn + 40 FFN, 2.48 GiB peak INT8 on USP=1, zero 3-step skips).
+    "t1_r6_turbo": {
+        "block": "2:2-12,3:12-22,4:2-12,5:2-12;taylor=0.5;sigma=1;max_alpha=0.85",
+        "attn": "2:22-26,4:18-26,5:12-18;taylor=0.5;sigma=1;max_alpha=0.85",
+        "ffn": "",
+        "quant": "int8",
+    },
+    # - t1_r6_max: BLOCK 2:2-14, 3:14-24, 4:2-14, 5:2-14 (46 full blocks, keeping
+    #   L0..1 & L14..49 100% fresh FFN on Step 5!) + ATTN 2:24-28, 4:19-28, 5:14-19
+    #   (64 Attn + 46 FFN, 2.48 GiB peak INT8 on USP=1, zero 3-step skips).
+    "t1_r6_max": {
+        "block": "2:2-14,3:14-24,4:2-14,5:2-14;taylor=0.5;sigma=1;max_alpha=0.85",
+        "attn": "2:24-28,4:19-28,5:14-19;taylor=0.5;sigma=1;max_alpha=0.85",
+        "ffn": "",
+        "quant": "int8",
+    },
+    # - t1_r6_ultra: Dual-range BLOCK with fresh L13 FFN bridge (53 full blocks:
+    #   [2,13) on {2,4,5} + [14,24) on {3,4}) + ATTN on L13 {2,4} & L24..31 {2,4,5}
+    #   (79 Attn + 53 FFN; L0..1, L24..49 FFNs, L32..49 full blocks, and 39/50 Step-5
+    #   FFNs 100% fresh; ultra-low 1.82 GiB peak INT8 on USP=1; zero 3-step skips).
+    "t1_r6_ultra": {
+        "block": "2:2-13,3:14-24,4:2-13+14-24,5:2-13;taylor=0.5;sigma=1;max_alpha=0.85",
+        "attn": "2:13+24-32,4:13+24-32,5:24-32;taylor=0.5;sigma=1;max_alpha=0.85",
         "ffn": "",
         "quant": "int8",
     },
@@ -169,20 +226,26 @@ def _parse_scales(expr: str) -> dict[int, float]:
     return out
 
 
-def _compute_record_steps(reuse_steps: set[int] | frozenset[int], need_order2: bool) -> frozenset[int]:
+def _compute_record_steps(
+    reuse_steps: set[int] | frozenset[int],
+    need_order2: bool,
+    blocked_steps: set[int] | frozenset[int] = frozenset(),
+) -> frozenset[int]:
     """Compute the exact minimal set of fresh steps that must be recorded before reuse.
 
-    For each reuse step ``r``, walks backward over non-reuse steps ``s < r`` and
+    For each reuse step ``r``, walks backward over non-reuse steps ``s < r`` that
+    are not occluded by ``blocked_steps`` (e.g. an enclosing block-range skip) and
     marks the last 1 step (0th-order) or last 2 steps (1st-order Taylor) as
-    required. Eliminates wasted HBM retention and quantization ops on early steps
-    whose values would be overwritten before any reuse occurs.
+    required. Eliminates wasted HBM retention and guarantees full 2-slot Taylor
+    history even when an earlier step was skipped by ``BLOCK_CACHE``.
     """
+    skip_all = set(reuse_steps) | set(blocked_steps)
     needed: set[int] = set()
     k = 2 if need_order2 else 1
     for r in sorted(reuse_steps):
         found = 0
         for s in range(r - 1, -1, -1):
-            if s in reuse_steps:
+            if s in skip_all:
                 continue
             needed.add(s)
             found += 1
@@ -439,6 +502,7 @@ class MiniMaxH3StepResidualCache:
         # after their final use (minimizes peak HBM and quantize ops).
         self._block_max_reuse: dict[tuple[int, int], int] = {}
         self._block_record_steps: dict[tuple[int, int], frozenset[int]] = {}
+        layer_block_skips: dict[int, set[int]] = {}
         if block_spec is not None:
             rng_reuse_steps: dict[tuple[int, int], set[int]] = {}
             for s, rngs in block_spec.step_ranges.items():
@@ -446,6 +510,8 @@ class MiniMaxH3StepResidualCache:
                     rng_reuse_steps.setdefault(rng, set()).add(s)
                     if s > self._block_max_reuse.get(rng, -1):
                         self._block_max_reuse[rng] = s
+                    for li in range(rng[0], rng[1]):
+                        layer_block_skips.setdefault(li, set()).add(s)
             need_o2 = block_spec.taylor != 0.0
             for rng, rsteps in rng_reuse_steps.items():
                 self._block_record_steps[rng] = _compute_record_steps(rsteps, need_o2)
@@ -461,7 +527,9 @@ class MiniMaxH3StepResidualCache:
                         self._attn_max_reuse[idx] = s
             need_o2 = attn_spec.taylor != 0.0
             for idx, rsteps in layer_reuse_steps.items():
-                self._attn_record_steps[idx] = _compute_record_steps(rsteps, need_o2)
+                self._attn_record_steps[idx] = _compute_record_steps(
+                    rsteps, need_o2, blocked_steps=layer_block_skips.get(idx, frozenset())
+                )
 
         self._ffn_max_reuse: dict[int, int] = {}
         self._ffn_record_steps: dict[int, frozenset[int]] = {}
@@ -474,7 +542,9 @@ class MiniMaxH3StepResidualCache:
                         self._ffn_max_reuse[idx] = s
             need_o2 = ffn_spec.taylor != 0.0
             for idx, rsteps in layer_reuse_steps.items():
-                self._ffn_record_steps[idx] = _compute_record_steps(rsteps, need_o2)
+                self._ffn_record_steps[idx] = _compute_record_steps(
+                    rsteps, need_o2, blocked_steps=layer_block_skips.get(idx, frozenset())
+                )
 
         # Stored history: key -> (slot1, slot2_or_None)
         self._block_deltas: dict[tuple[int, int], tuple[_HistorySlot, _HistorySlot | None]] = {}

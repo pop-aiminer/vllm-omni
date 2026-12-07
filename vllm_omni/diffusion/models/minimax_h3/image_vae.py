@@ -466,21 +466,72 @@ def _assemble_tiles_uniform(
     return output
 
 
+def _assemble_tiles_nonuniform(
+    rows: list[list[torch.Tensor]],
+    y_overlap: Sequence[int],
+    x_overlap: Sequence[int],
+) -> torch.Tensor:
+    """Vectorized bit-exact tile assembly for equal-sized tiles with non-uniform overlaps (e.g. overlap=32/48)."""
+    n_rows, n_cols = len(rows), len(rows[0])
+    sample = rows[0][0]
+    tile_h, tile_w = sample.shape[-2], sample.shape[-1]
+    grid = torch.stack([torch.stack(row, dim=0) for row in rows], dim=0)
+    work = grid.clone()
+    if n_rows > 1:
+        for yo_val in sorted(set(y_overlap)):
+            if yo_val <= 0:
+                continue
+            prev_idx = [i for i, o in enumerate(y_overlap) if o == yo_val]
+            next_idx = [i + 1 for i in prev_idx]
+            pos_y = torch.arange(yo_val, device=sample.device, dtype=sample.dtype)
+            wy_a = (1 - pos_y / yo_val).view(*([1] * (grid.ndim - 2)), yo_val, 1)
+            wy_b = (pos_y / yo_val).view(*([1] * (grid.ndim - 2)), yo_val, 1)
+            blended_y = grid[prev_idx, ..., tile_h - yo_val :, :] * wy_a
+            blended_y.add_(grid[next_idx, ..., :yo_val, :] * wy_b)
+            work[next_idx, ..., :yo_val, :] = blended_y
+    if n_cols > 1:
+        for xo_val in sorted(set(x_overlap)):
+            if xo_val <= 0:
+                continue
+            prev_idx = [j for j, o in enumerate(x_overlap) if o == xo_val]
+            next_idx = [j + 1 for j in prev_idx]
+            pos_x = torch.arange(xo_val, device=sample.device, dtype=sample.dtype)
+            wx_a = (1 - pos_x / xo_val).view(*([1] * (grid.ndim - 1)), xo_val)
+            wx_b = (pos_x / xo_val).view(*([1] * (grid.ndim - 1)), xo_val)
+            blended_x = grid[:, prev_idx, ..., tile_w - xo_val :] * wx_a
+            blended_x.add_(work[:, next_idx, ..., :xo_val] * wx_b)
+            work[:, next_idx, ..., :xo_val] = blended_x
+
+    y_keep = [tile_h - o for o in y_overlap] + [tile_h]
+    x_keep = [tile_w - o for o in x_overlap] + [tile_w]
+    row_strips = [
+        torch.cat([work[r, c, ..., : y_keep[r], : x_keep[c]] for c in range(n_cols)], dim=-1)
+        for r in range(n_rows)
+    ]
+    return torch.cat(row_strips, dim=-2)
+
+
 def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
     last_row, last_col = len(rows) - 1, len(rows[0]) - 1
     first_shape = rows[0][0].shape
     tile_h, tile_w = first_shape[-2], first_shape[-1]
     yo = y_overlap[0] if y_overlap else 0
     xo = x_overlap[0] if x_overlap else 0
+    same_shape = (last_row > 0 or last_col > 0) and all(tile.shape == first_shape for row in rows for tile in row)
     if (
-        (last_row > 0 or last_col > 0)
+        same_shape
         and all(o == yo for o in y_overlap)
         and all(o == xo for o in x_overlap)
         and 0 <= yo <= tile_h // 2
         and 0 <= xo <= tile_w // 2
-        and all(tile.shape == first_shape for row in rows for tile in row)
     ):
         return _assemble_tiles_uniform(rows, yo, xo)
+    if (
+        same_shape
+        and all(0 <= o <= tile_h // 2 for o in y_overlap)
+        and all(0 <= o <= tile_w // 2 for o in x_overlap)
+    ):
+        return _assemble_tiles_nonuniform(rows, y_overlap, x_overlap)
 
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
     width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
@@ -573,8 +624,15 @@ class MiniMaxH3ImageVAE(nn.Module):
         ratio = MINIMAX_H3_IMAGE_VAE_RATIO
         scale = ratio if latent_in else 1
         height, width = x.shape[-2] * scale, x.shape[-1] * scale
-        y_idx, y_len, y_overlap = _split_tiles(height, self.tile_size, self.tile_overlap_min)
-        x_idx, x_len, x_overlap = _split_tiles(width, self.tile_size, self.tile_overlap_min)
+        overlap_min = self.tile_overlap_min
+        if latent_in:
+            ov_env = os.getenv("VLLM_OMNI_VAE_TILE_OVERLAP", "").strip()
+            if ov_env.isdigit():
+                ov_val = int(ov_env)
+                if 0 <= ov_val <= self.tile_size // 2 and ov_val % MINIMAX_H3_IMAGE_VAE_RATIO == 0:
+                    overlap_min = ov_val
+        y_idx, y_len, y_overlap = _split_tiles(height, self.tile_size, overlap_min)
+        x_idx, x_len, x_overlap = _split_tiles(width, self.tile_size, overlap_min)
         tiles = [
             x[..., top // scale : (top + tile_h) // scale, left // scale : (left + tile_w) // scale]
             for top, tile_h in zip(y_idx, y_len)

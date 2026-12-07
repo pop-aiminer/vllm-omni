@@ -404,6 +404,121 @@ def _indexed_gate_rms_norm_scale_shift_maskless_kernel(
     tl.store(modulated_out_ptr + row * stride_mod_out_row + col, normalized * (1.0 + scale) + shift)
 
 
+@triton.jit
+def _rms_norm_indexed_scale_shift_maskless_mr_kernel(
+    output_ptr,
+    x_ptr,
+    weight_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    stride_out_row,
+    stride_x_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    total_rows,
+    row_offset,
+    hidden_size: tl.constexpr,
+    bt: tl.constexpr,
+    eps: tl.constexpr,
+):
+    """Multi-row maskless RMSNorm+AdaLN with BF16-cached parameters in UB."""
+    r0 = tl.program_id(0).to(tl.int64) * bt + row_offset
+    col = tl.arange(0, hidden_size)
+    weight_bf = tl.load(weight_ptr + col)
+    idx0 = tl.load(indices_ptr + r0 * stride_indices).to(tl.int32)
+    shift0_bf = tl.load(shift_ptr + idx0 * stride_shift_row + col)
+    scale0_bf = tl.load(scale_ptr + idx0 * stride_scale_row + col)
+    for dt in tl.static_range(0, bt):
+        row = r0 + dt
+        if row < total_rows:
+            if dt == 0:
+                sh_bf, sc_bf = shift0_bf, scale0_bf
+            else:
+                idx = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
+                if idx == idx0:
+                    sh_bf, sc_bf = shift0_bf, scale0_bf
+                else:
+                    sh_bf = tl.load(shift_ptr + idx * stride_shift_row + col)
+                    sc_bf = tl.load(scale_ptr + idx * stride_scale_row + col)
+            xf = tl.load(x_ptr + row * stride_x_row + col).to(tl.float32)
+            var = tl.sum(xf * xf, axis=0) / hidden_size
+            norm = xf * tl.rsqrt(var + eps) * weight_bf.to(tl.float32)
+            out = norm * (1.0 + sc_bf.to(tl.float32)) + sh_bf.to(tl.float32)
+            tl.store(output_ptr + row * stride_out_row + col, out.to(tl.bfloat16))
+
+
+@triton.jit
+def _indexed_gate_rms_norm_scale_shift_maskless_mr_kernel(
+    residual_out_ptr,
+    modulated_out_ptr,
+    residual_ptr,
+    gate_ptr,
+    branch_ptr,
+    weight_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    stride_res_out_row,
+    stride_mod_out_row,
+    stride_residual_row,
+    stride_gate_row,
+    stride_branch_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    total_rows,
+    row_offset,
+    hidden_size: tl.constexpr,
+    bt: tl.constexpr,
+    eps: tl.constexpr,
+):
+    """Multi-row maskless Gate+RMSNorm+AdaLN with BF16-cached parameters in UB."""
+    r0 = tl.program_id(0).to(tl.int64) * bt + row_offset
+    col = tl.arange(0, hidden_size)
+    weight_bf = tl.load(weight_ptr + col)
+    idx0 = tl.load(indices_ptr + r0 * stride_indices).to(tl.int32)
+    gate0_bf = tl.load(gate_ptr + idx0 * stride_gate_row + col)
+    shift0_bf = tl.load(shift_ptr + idx0 * stride_shift_row + col)
+    scale0_bf = tl.load(scale_ptr + idx0 * stride_scale_row + col)
+    for dt in tl.static_range(0, bt):
+        row = r0 + dt
+        if row < total_rows:
+            if dt == 0:
+                g_bf, sh_bf, sc_bf = gate0_bf, shift0_bf, scale0_bf
+            else:
+                idx = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
+                if idx == idx0:
+                    g_bf, sh_bf, sc_bf = gate0_bf, shift0_bf, scale0_bf
+                else:
+                    g_bf = tl.load(gate_ptr + idx * stride_gate_row + col)
+                    sh_bf = tl.load(shift_ptr + idx * stride_shift_row + col)
+                    sc_bf = tl.load(scale_ptr + idx * stride_scale_row + col)
+            res = tl.load(residual_ptr + row * stride_residual_row + col).to(tl.float32)
+            br = tl.load(branch_ptr + row * stride_branch_row + col).to(tl.float32)
+            upd = (res + g_bf.to(tl.float32) * br).to(tl.bfloat16)
+            tl.store(residual_out_ptr + row * stride_res_out_row + col, upd)
+            upd_f = upd.to(tl.float32)
+            var = tl.sum(upd_f * upd_f, axis=0) / hidden_size
+            norm = upd_f * tl.rsqrt(var + eps) * weight_bf.to(tl.float32)
+            out = norm * (1.0 + sc_bf.to(tl.float32)) + sh_bf.to(tl.float32)
+            tl.store(modulated_out_ptr + row * stride_mod_out_row + col, out.to(tl.bfloat16))
+
+
+_NPU_MOD_MR_RMS_BT = 4
+_NPU_MOD_MR_GATE_BT = 2
+_NPU_MOD_MR_RMS_UNSUPPORTED = False
+_NPU_MOD_MR_GATE_UNSUPPORTED = False
+
+
+def _launch_mr_row_chunks(kernel, rows: int, bt: int, *args, **kwargs) -> None:
+    max_chunk_rows = _MAX_1D_GRID_SIZE * bt
+    for row_offset in range(0, rows, max_chunk_rows):
+        chunk_rows = min(rows - row_offset, max_chunk_rows)
+        kernel[((chunk_rows + bt - 1) // bt,)](*args, rows, row_offset, bt=bt, **kwargs)
+
+
 def _npu_maskless_enabled(device_type: str, hidden_size: int, *tensors: torch.Tensor) -> bool:
     if device_type != "npu":
         return False
@@ -412,6 +527,16 @@ def _npu_maskless_enabled(device_type: str, hidden_size: int, *tensors: torch.Te
     if hidden_size <= 0 or hidden_size > 8192 or hidden_size % 16 != 0:
         return False
     return all(t.stride(-1) == 1 for t in tensors)
+
+
+def _npu_maskless_mr_enabled(device_type: str, rows: int, hidden_size: int, *tensors: torch.Tensor) -> bool:
+    if rows < 256 or hidden_size > 6144:
+        return False
+    if os.getenv("VLLM_OMNI_NPU_MOD_MASKLESS_MR", "1") == "0":
+        return False
+    if not _npu_maskless_enabled(device_type, hidden_size, *tensors):
+        return False
+    return all(t.dtype == torch.bfloat16 for t in tensors)
 
 
 def _npu_multirow_setting(device_type: str) -> int:
@@ -560,6 +685,33 @@ def _rms_norm_indexed_scale_shift_impl(
         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
+    global _NPU_MOD_MR_RMS_UNSUPPORTED
+    if (
+        not _NPU_MOD_MR_RMS_UNSUPPORTED
+        and _npu_maskless_mr_enabled(x.device.type, rows, hidden_size, output, x, weight, shift, scale)
+    ):
+        try:
+            _launch_mr_row_chunks(
+                _rms_norm_indexed_scale_shift_maskless_mr_kernel,
+                rows,
+                _NPU_MOD_MR_RMS_BT,
+                output,
+                x,
+                weight,
+                shift,
+                scale,
+                indices,
+                output.stride(0),
+                x.stride(0),
+                shift.stride(0),
+                scale.stride(0),
+                indices.stride(0),
+                hidden_size=hidden_size,
+                eps=eps,
+            )
+            return output
+        except Exception:
+            _NPU_MOD_MR_RMS_UNSUPPORTED = True
     if rows and _npu_maskless_enabled(x.device.type, hidden_size, output, x, weight, shift, scale):
         _launch_row_chunks(
             _rms_norm_indexed_scale_shift_maskless_kernel,
@@ -649,6 +801,51 @@ def _indexed_gate_rms_norm_scale_shift_impl(
     residual_out = torch.empty_like(residual)
     modulated_out = torch.empty_like(residual)
     rows, hidden_size = residual.shape
+    global _NPU_MOD_MR_GATE_UNSUPPORTED
+    if (
+        not _NPU_MOD_MR_GATE_UNSUPPORTED
+        and _npu_maskless_mr_enabled(
+            residual.device.type,
+            rows,
+            hidden_size,
+            residual_out,
+            modulated_out,
+            residual,
+            gate,
+            branch,
+            weight,
+            shift,
+            scale,
+        )
+    ):
+        try:
+            _launch_mr_row_chunks(
+                _indexed_gate_rms_norm_scale_shift_maskless_mr_kernel,
+                rows,
+                _NPU_MOD_MR_GATE_BT,
+                residual_out,
+                modulated_out,
+                residual,
+                gate,
+                branch,
+                weight,
+                shift,
+                scale,
+                indices,
+                residual_out.stride(0),
+                modulated_out.stride(0),
+                residual.stride(0),
+                gate.stride(0),
+                branch.stride(0),
+                shift.stride(0),
+                scale.stride(0),
+                indices.stride(0),
+                hidden_size=hidden_size,
+                eps=eps,
+            )
+            return residual_out, modulated_out
+        except Exception:
+            _NPU_MOD_MR_GATE_UNSUPPORTED = True
     if rows and _npu_maskless_enabled(
         residual.device.type, hidden_size, residual_out, modulated_out, residual, gate, branch, weight, shift, scale
     ):

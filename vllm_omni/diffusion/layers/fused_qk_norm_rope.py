@@ -800,6 +800,75 @@ if HAS_TRITON:
                 tl.store(obase + 96 + d32[None, :], n2)
 
     @triton.jit
+    def _npu_qk_rope96_fused_bt_kernel(
+        out_q_ptr,
+        out_k_ptr,
+        q_ptr,
+        k_ptr,
+        qw_ptr,
+        kw_ptr,
+        rope_ptr,
+        total_toks,
+        tok_offset,
+        q_stride_t,
+        q_stride_h,
+        k_stride_t,
+        k_stride_h,
+        oq_stride_t,
+        oq_stride_h,
+        ok_stride_t,
+        ok_stride_h,
+        rope_stride_t,
+        BH: tl.constexpr,
+        BT: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        """Fused dual-QK RMSNorm + partial-96 RoPE sharing cos/sin loads in one launch."""
+        tb = tl.program_id(0).to(tl.int64) * BT + tok_offset
+        hg = tl.program_id(1).to(tl.int64)
+        h = hg * BH + tl.arange(0, BH)
+        d48 = tl.arange(0, 48)
+        d32 = tl.arange(0, 32)
+        qw0 = tl.load(qw_ptr + d48).to(tl.float32)[None, :]
+        qw1 = tl.load(qw_ptr + 48 + d48).to(tl.float32)[None, :]
+        qw2 = tl.load(qw_ptr + 96 + d32).to(tl.float32)[None, :]
+        kw0 = tl.load(kw_ptr + d48).to(tl.float32)[None, :]
+        kw1 = tl.load(kw_ptr + 48 + d48).to(tl.float32)[None, :]
+        kw2 = tl.load(kw_ptr + 96 + d32).to(tl.float32)[None, :]
+        for i in tl.static_range(BT):
+            tok = tb + i
+            if tok < total_toks:
+                rbase = rope_ptr + tok * rope_stride_t
+                cos = tl.load(rbase + d48).to(tl.float32)[None, :]
+                sin = tl.load(rbase + 48 + d48).to(tl.float32)[None, :]
+
+                qbase = q_ptr + tok * q_stride_t + h[:, None] * q_stride_h
+                q0 = tl.load(qbase + d48[None, :]).to(tl.float32)
+                q1 = tl.load(qbase + 48 + d48[None, :]).to(tl.float32)
+                q2 = tl.load(qbase + 96 + d32[None, :]).to(tl.float32)
+                qsq = tl.sum(q0 * q0, axis=1) + tl.sum(q1 * q1, axis=1) + tl.sum(q2 * q2, axis=1)
+                qinv = tl.rsqrt(qsq / 128.0 + eps)[:, None]
+                qn0 = (q0 * qinv * qw0).to(tl.bfloat16).to(tl.float32)
+                qn1 = (q1 * qinv * qw1).to(tl.bfloat16).to(tl.float32)
+                oqbase = out_q_ptr + tok * oq_stride_t + h[:, None] * oq_stride_h
+                tl.store(oqbase + d48[None, :], (qn0 * cos - qn1 * sin).to(tl.bfloat16))
+                tl.store(oqbase + 48 + d48[None, :], (qn1 * cos + qn0 * sin).to(tl.bfloat16))
+                tl.store(oqbase + 96 + d32[None, :], (q2 * qinv * qw2).to(tl.bfloat16))
+
+                kbase = k_ptr + tok * k_stride_t + h[:, None] * k_stride_h
+                k0 = tl.load(kbase + d48[None, :]).to(tl.float32)
+                k1 = tl.load(kbase + 48 + d48[None, :]).to(tl.float32)
+                k2 = tl.load(kbase + 96 + d32[None, :]).to(tl.float32)
+                ksq = tl.sum(k0 * k0, axis=1) + tl.sum(k1 * k1, axis=1) + tl.sum(k2 * k2, axis=1)
+                kinv = tl.rsqrt(ksq / 128.0 + eps)[:, None]
+                kn0 = (k0 * kinv * kw0).to(tl.bfloat16).to(tl.float32)
+                kn1 = (k1 * kinv * kw1).to(tl.bfloat16).to(tl.float32)
+                okbase = out_k_ptr + tok * ok_stride_t + h[:, None] * ok_stride_h
+                tl.store(okbase + d48[None, :], (kn0 * cos - kn1 * sin).to(tl.bfloat16))
+                tl.store(okbase + 48 + d48[None, :], (kn1 * cos + kn0 * sin).to(tl.bfloat16))
+                tl.store(okbase + 96 + d32[None, :], (k2 * kinv * kw2).to(tl.bfloat16))
+
+    @triton.jit
     def _npu_rms_norm_rope96_to_wire_2shard_bt_kernel(
         wire_ptr,
         x_ptr,
@@ -909,12 +978,20 @@ if HAS_TRITON:
 
 _NPU_ROPE96_MAX_GRID_T = 65535
 _NPU_ROPE96_BT = 4
+_NPU_ROPE96_FUSED_BT = 2
+_NPU_TRITON_QK_FUSED_UNSUPPORTED = False
 
 
 def _npu_triton_rope96_enabled() -> bool:
     if not HAS_TRITON:
         return False
     return os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "2").strip() not in ("0", "false", "False")
+
+
+def _npu_triton_qk_rope_fused_enabled() -> bool:
+    if _NPU_TRITON_QK_FUSED_UNSUPPORTED or not _npu_triton_rope96_enabled():
+        return False
+    return os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE_FUSED", "1").strip() not in ("0", "false", "False")
 
 
 def npu_fused_rms_norm_rope_single(
@@ -1072,6 +1149,71 @@ def _npu_qk_norm_rope(
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Use fast single-load Triton-Ascend RMSNorm+RoPE96 (or Ascend primitives fallback) for MiniMax-H3 DiT."""
+    global _NPU_TRITON_QK_FUSED_UNSUPPORTED
+    if _npu_triton_qk_rope_fused_enabled() and q.ndim == 3 and q.shape == k.shape:
+        tokens, heads, head_dim = q.shape
+        if (
+            q.device.type == "npu"
+            and k.device == q.device
+            and q_weight.device == q.device
+            and k_weight.device == q.device
+            and rope_table.device == q.device
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and head_dim == _FUSED_HEAD_DIM
+            and rotary_dim == _FUSED_ROTARY_DIM
+            and rope_table.ndim == 2
+            and rope_table.shape[0] >= tokens
+            and rope_table.shape[-1] == rotary_dim
+            and q.stride(-1) == 1
+            and k.stride(-1) == 1
+            and q_weight.stride(-1) == 1
+            and k_weight.stride(-1) == 1
+            and rope_table.stride(-1) == 1
+        ):
+            bh = 0
+            for cand in (56, 28, 14, 8):
+                if heads % cand == 0:
+                    bh = cand
+                    break
+            if bh > 0:
+                out_q = torch.empty((tokens, heads, head_dim), dtype=q.dtype, device=q.device)
+                out_k = torch.empty((tokens, heads, head_dim), dtype=k.dtype, device=k.device)
+                if tokens == 0:
+                    return out_q, out_k
+                bt = _NPU_ROPE96_FUSED_BT
+                max_toks_chunk = _NPU_ROPE96_MAX_GRID_T * bt
+                n_hg = heads // bh
+                try:
+                    for tok_off in range(0, tokens, max_toks_chunk):
+                        chunk_toks = min(max_toks_chunk, tokens - tok_off)
+                        grid = ((chunk_toks + bt - 1) // bt, n_hg)
+                        _npu_qk_rope96_fused_bt_kernel[grid](
+                            out_q,
+                            out_k,
+                            q,
+                            k,
+                            q_weight,
+                            k_weight,
+                            rope_table,
+                            tokens,
+                            tok_off,
+                            q.stride(0),
+                            q.stride(1),
+                            k.stride(0),
+                            k.stride(1),
+                            out_q.stride(0),
+                            out_q.stride(1),
+                            out_k.stride(0),
+                            out_k.stride(1),
+                            rope_table.stride(0),
+                            BH=bh,
+                            BT=bt,
+                            eps=eps,
+                        )
+                    return out_q, out_k
+                except Exception:
+                    _NPU_TRITON_QK_FUSED_UNSUPPORTED = True
     if _npu_triton_rope96_enabled():
         return (
             npu_fused_rms_norm_rope_single(q, q_weight, rope_table, eps, rotary_dim=rotary_dim),

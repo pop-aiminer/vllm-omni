@@ -52,8 +52,10 @@ _RF_SINGLE_FRAME_PERM_CACHE: OrderedDict[
 _RF_PERM_CACHE_MAX = 16
 
 _ADABSA_DIAG_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_ADABSA_2D_NBR_CACHE: dict[tuple, torch.Tensor] = {}
 _BSND_POOL_TRITON_KERNEL: Any = None
 _BSND_SPLIT2_TRITON_KERNEL: Any = None
+_BSND_YPOOL4_TRITON_KERNEL: Any = None
 _BSND_POOL_TRITON_UNSUPPORTED: bool = False
 
 
@@ -73,6 +75,56 @@ def _get_cached_diag_indices(
             _ADABSA_DIAG_CACHE.clear()
         _ADABSA_DIAG_CACHE[key] = cached
     return cached
+
+
+def _get_cached_2d_neighbor_indices(
+    num_blocks: int,
+    device: torch.device,
+    *,
+    w_blk: int = 0,
+    pin_2d_mode: str = "7nbr",
+    has_straddle: bool = False,
+    keep_diag: bool = True,
+    keep_tridiag: bool = True,
+) -> torch.Tensor | None:
+    """Return cached [1, 1, N, K] int64 column indices for single-scatter 2D neighbor pinning.
+
+    In 2D-tiled 8x16 blocks (``w_blk = W_tok // 16 = 8`` at 4K), horizontal neighbors are
+    ``+-1`` and vertical ``y=256*k`` neighbors are ``+-w_blk``. When ``prefix_len % 128 != 0``,
+    every 8x16 visual block straddles two AdaBSA blocks, so bottom-edge ``y=7`` tokens and
+    top-edge ``y=0`` tokens directly across ``y=256*k`` also couple at exact offset
+    ``+-(w_blk - 1)``. Pinning ``{0, +-1, +-w_blk, +-(w_blk - 1)}`` in one ``scatter_``
+    eliminates horizontal ``y=256*k`` seams across all prefix lengths.
+    """
+    mode = pin_2d_mode.strip().lower()
+    use_2d = w_blk >= 2 and mode not in ("0", "off", "false", "none", "tridiag")
+    use_straddle_vert = use_2d and has_straddle and mode in ("7nbr", "auto", "1", "true", "on")
+    use_tridiag_only = (not use_2d) and keep_tridiag and has_straddle
+    key = (num_blocks, str(device), w_blk if use_2d else 0, use_straddle_vert, keep_diag, use_tridiag_only)
+    cached = _ADABSA_2D_NBR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    offsets: list[int] = []
+    if keep_diag:
+        offsets.append(0)
+    if use_2d:
+        offsets.extend((-1, 1, -w_blk, w_blk))
+        if use_straddle_vert:
+            offsets.extend((-(w_blk - 1), w_blk - 1))
+    elif use_tridiag_only:
+        offsets.extend((-1, 1))
+    if not offsets:
+        return None
+    # Preserve order while deduplicating (e.g. w_blk == 2 -> w_blk - 1 == 1).
+    uniq_offsets = list(dict.fromkeys(offsets))
+    base = torch.arange(num_blocks, device=device, dtype=torch.long)
+    max_col = max(0, num_blocks - 1)
+    cols = torch.stack([(base + o).clamp(0, max_col) for o in uniq_offsets], dim=-1)
+    cols = cols.view(1, 1, num_blocks, len(uniq_offsets)).contiguous()
+    if len(_ADABSA_2D_NBR_CACHE) >= 64:
+        _ADABSA_2D_NBR_CACHE.clear()
+    _ADABSA_2D_NBR_CACHE[key] = cols
+    return cols
 
 
 def _get_bsnd_qk_pool_triton_kernel() -> Any:
@@ -234,6 +286,171 @@ def _get_bsnd_qk_split2_triton_kernel() -> Any:
         _BSND_POOL_TRITON_UNSUPPORTED = True
         return None
     return _BSND_SPLIT2_TRITON_KERNEL
+
+
+def _get_bsnd_qk_ypool4_triton_kernel() -> Any:
+    global _BSND_YPOOL4_TRITON_KERNEL, _BSND_POOL_TRITON_UNSUPPORTED
+    if _BSND_YPOOL4_TRITON_KERNEL is not None or _BSND_POOL_TRITON_UNSUPPORTED:
+        return _BSND_YPOOL4_TRITON_KERNEL
+    try:
+        from vllm.triton_utils import tl, triton
+
+        @triton.jit
+        def _npu_bsnd_qk_ypool4_pool_kernel(
+            q_ptr,
+            k_ptr,
+            q_out_ptr,
+            k_out_ptr,
+            seq_len,
+            stride_b,
+            stride_s,
+            stride_out_b,
+            stride_out_h,
+            head_groups,
+            SUB_SIZE: tl.constexpr,
+            POOL_STRIDE: tl.constexpr,
+            GH: tl.constexpr,
+            HEAD_DIM: tl.constexpr,
+            BT: tl.constexpr,
+        ):
+            """Pool each 128-tok block into 4x32-tok quadrants preserving y-RoPE."""
+            sub_idx = tl.program_id(0)
+            bg = tl.program_id(1)
+            b = bg // head_groups
+            h0 = (bg % head_groups) * GH
+            s_start = sub_idx * SUB_SIZE
+            s_end = tl.minimum(s_start + SUB_SIZE, seq_len)
+            count = tl.maximum((s_end - s_start + POOL_STRIDE - 1) // POOL_STRIDE, 0)
+
+            col = tl.arange(0, GH * HEAD_DIM)
+            t_step = tl.arange(0, BT)
+            acc_q = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+            acc_k = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+
+            n_steps: tl.constexpr = SUB_SIZE // POOL_STRIDE
+            base_off = b * stride_b + h0 * HEAD_DIM + col[None, :]
+            for sb in tl.static_range(0, n_steps, BT):
+                t_offs = s_start + (sb + t_step) * POOL_STRIDE
+                t_mask = t_offs < s_end
+                ptrs = base_off + t_offs[:, None] * stride_s
+                qv = tl.load(q_ptr + ptrs, mask=t_mask[:, None], other=0.0).to(tl.float32)
+                kv = tl.load(k_ptr + ptrs, mask=t_mask[:, None], other=0.0).to(tl.float32)
+                acc_q += tl.sum(qv, axis=0)
+                acc_k += tl.sum(kv, axis=0)
+
+            inv_c = tl.where(count > 0, 1.0 / tl.maximum(count, 1).to(tl.float32), 0.0)
+            gh_offs = tl.arange(0, GH)
+            d_offs = tl.arange(0, HEAD_DIM)
+            out_off = (
+                b * stride_out_b
+                + (h0 + gh_offs[:, None]) * stride_out_h
+                + sub_idx * HEAD_DIM
+                + d_offs[None, :]
+            )
+            tl.store(q_out_ptr + out_off, tl.reshape(acc_q * inv_c, (GH, HEAD_DIM)).to(q_out_ptr.dtype.element_ty))
+            tl.store(k_out_ptr + out_off, tl.reshape(acc_k * inv_c, (GH, HEAD_DIM)).to(k_out_ptr.dtype.element_ty))
+
+        _BSND_YPOOL4_TRITON_KERNEL = _npu_bsnd_qk_ypool4_pool_kernel
+    except Exception:
+        _BSND_POOL_TRITON_UNSUPPORTED = True
+        return None
+    return _BSND_YPOOL4_TRITON_KERNEL
+
+
+def _bsnd_block_ypool4_torch(
+    x: torch.Tensor, block_size: int, pool_stride: int = 1
+) -> torch.Tensor:
+    """Reference BSND->BNSD 4-quadrant sub-block mean pool ([B, H, 4*num_blocks, D])."""
+    bsz, seq_len, num_heads, head_dim = x.shape
+    sub_size = block_size // 4
+    num_blocks = math.ceil(seq_len / block_size)
+    n_sub = num_blocks * 4
+    full_subs = seq_len // sub_size
+    rem = seq_len - full_subs * sub_size
+    out = torch.zeros((bsz, n_sub, num_heads, head_dim), dtype=x.dtype, device=x.device)
+    if full_subs > 0:
+        main = x[:, : full_subs * sub_size].reshape(bsz * full_subs, sub_size, num_heads * head_dim)
+        if pool_stride > 1 and sub_size % pool_stride == 0:
+            main = main[:, ::pool_stride, :]
+        out[:, :full_subs] = main.mean(dim=1).view(bsz, full_subs, num_heads, head_dim)
+    if rem > 0:
+        tail = x[:, full_subs * sub_size :]
+        if pool_stride > 1:
+            tail = tail[:, ::pool_stride, :, :]
+        out[:, full_subs : full_subs + 1] = tail.mean(dim=1, keepdim=True)
+    return out.transpose(1, 2).contiguous()
+
+
+def _bsnd_qk_ypool4_mean_pool(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    block_size: int,
+    pool_stride: int = 2,
+    *,
+    use_triton: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pool BSND Q & K into BNSD [B, H, 4*num_blocks, D] (32-tok y-preserving quadrants)."""
+    global _BSND_POOL_TRITON_UNSUPPORTED
+    bsz, seq_len, num_heads, head_dim = q.shape
+    sub_size = block_size // 4
+    num_blocks = math.ceil(seq_len / block_size)
+    n_sub = num_blocks * 4
+    eff_stride = pool_stride if (pool_stride > 0 and sub_size % pool_stride == 0) else 1
+    if (
+        use_triton
+        and q.device.type == "npu"
+        and not _BSND_POOL_TRITON_UNSUPPORTED
+        and q.shape == k.shape
+        and q.dtype == k.dtype
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and head_dim > 0
+        and (head_dim & (head_dim - 1)) == 0
+    ):
+        kernel = _get_bsnd_qk_ypool4_triton_kernel()
+        if kernel is not None:
+            if num_heads % 8 == 0 and head_dim <= 128:
+                gh = 8
+            elif num_heads % 4 == 0:
+                gh = 4
+            elif num_heads % 2 == 0:
+                gh = 2
+            else:
+                gh = 1
+            head_groups = num_heads // gh
+            n_steps = sub_size // eff_stride
+            bt = 8 if n_steps >= 8 else (4 if n_steps >= 4 else (2 if n_steps >= 2 else 1))
+            q_out = torch.empty((bsz, num_heads, n_sub, head_dim), dtype=q.dtype, device=q.device)
+            k_out = torch.empty((bsz, num_heads, n_sub, head_dim), dtype=k.dtype, device=k.device)
+            try:
+                kernel[(n_sub, bsz * head_groups)](
+                    q,
+                    k,
+                    q_out,
+                    k_out,
+                    seq_len,
+                    q.stride(0),
+                    q.stride(1),
+                    q_out.stride(0),
+                    q_out.stride(1),
+                    head_groups,
+                    SUB_SIZE=sub_size,
+                    POOL_STRIDE=eff_stride,
+                    GH=gh,
+                    HEAD_DIM=head_dim,
+                    BT=bt,
+                )
+                return q_out, k_out
+            except Exception as exc:
+                _BSND_POOL_TRITON_UNSUPPORTED = True
+                logger.warning_once(
+                    "BSND Triton ypool4 failed (%s); falling back to PyTorch ypool4.",
+                    exc,
+                )
+    return (
+        _bsnd_block_ypool4_torch(q, block_size, eff_stride),
+        _bsnd_block_ypool4_torch(k, block_size, eff_stride),
+    )
 
 
 def _bsnd_block_split2_mean_pool_torch(
@@ -400,6 +617,9 @@ def _build_smask_from_topk(
     *,
     keep_diag: bool = True,
     keep_tridiag: bool = True,
+    w_blk: int = 0,
+    pin_2d_mode: str = "7nbr",
+    has_straddle: bool = False,
     pin_text: bool = True,
     pin_text_rows: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -409,15 +629,18 @@ def _build_smask_from_topk(
     smask = torch.zeros((bsz, head_num, num_blocks, align32), dtype=torch.int8, device=topk_idx.device)
     idx_i64 = topk_idx if topk_idx.dtype == torch.int64 else topk_idx.to(torch.int64)
     smask.scatter_(-1, idx_i64, 1)
-    if keep_diag or keep_tridiag:
-        # Use 4D scatter_ instead of advanced indexing smask[:, :, diag, diag] = 1:
-        # on Ascend A3, aclnnIndexPut cliffs 26x at H=56 (3.39 ms vs 0.08 ms for scatter_).
-        diag_col, prev_col, next_col = _get_cached_diag_indices(num_blocks, topk_idx.device)
-        if keep_diag:
-            smask.scatter_(-1, diag_col.expand(bsz, head_num, num_blocks, 1), 1)
-        if keep_tridiag:
-            smask.scatter_(-1, prev_col.expand(bsz, head_num, num_blocks, 1), 1)
-            smask.scatter_(-1, next_col.expand(bsz, head_num, num_blocks, 1), 1)
+    # Single 4D scatter_ pins self + 2D spatial neighbors (avoids 26x aclnnIndexPut cliff).
+    nbr_cols = _get_cached_2d_neighbor_indices(
+        num_blocks,
+        topk_idx.device,
+        w_blk=w_blk,
+        pin_2d_mode=pin_2d_mode,
+        has_straddle=has_straddle,
+        keep_diag=keep_diag,
+        keep_tridiag=keep_tridiag,
+    )
+    if nbr_cols is not None:
+        smask.scatter_(-1, nbr_cols.expand(bsz, head_num, num_blocks, -1), 1)
     if n_txt_blocks > 0 and pin_text:
         smask[:, :, :, :n_txt_blocks] = 1
         if pin_text_rows:
@@ -439,7 +662,10 @@ def _estimate_mask_bsnd_pool(
     block_size: int,
     n_txt_blocks: int,
     prefix_len: int = 0,
-    pool_stride: int = 1,
+    pool_stride: int = 2,
+    pool_mode: str = "ypool4",
+    w_blk: int = 0,
+    pin_2d_mode: str = "7nbr",
     use_split2: bool = True,
     use_triton: bool = True,
     fp32_matmul: bool = False,
@@ -449,27 +675,55 @@ def _estimate_mask_bsnd_pool(
     pin_text_rows: bool = True,
     save_topk: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Zero-full-transpose BSND block-mean-pool mask estimator for native BSND AdaBSA."""
+    """Zero-full-transpose BSND mask estimator for native BSND AdaBSA.
+
+    Default ``pool_mode="ypool4"`` splits each 128-token 2D tile block into 4x32-token
+    quadrants preserving ``y``-RoPE alignment, applies row-normalized ``softmax`` per
+    sub-query before ``avg_pool2d(4, 4)``, and pins exact 2D horizontal+vertical neighbors
+    (``+-1, +-w_blk, +-(w_blk-1)``) so ``y=256*k`` and ``x=512*k`` boundaries stay seamless.
+    """
     bsz, seq_len, head_num, _ = q_c.shape
     num_blocks = math.ceil(seq_len / block_size)
-    split_offset = (prefix_len % block_size) if (use_split2 and prefix_len > 0) else 0
-    q_pool, k_pool = _bsnd_qk_block_mean_pool(
-        q_c, k_c, block_size, pool_stride, split_offset=split_offset, use_triton=use_triton
-    )
-    if fp32_matmul:
-        raw_scores = torch.matmul(q_pool.float(), k_pool.float().transpose(-1, -2))
+    has_straddle = (prefix_len % block_size) != 0
+    use_ypool4 = pool_mode.strip().lower() == "ypool4" and block_size % 4 == 0
+    if use_ypool4:
+        sub_size = block_size // 4
+        n_sub = num_blocks * 4
+        q_pool, k_pool = _bsnd_qk_ypool4_mean_pool(
+            q_c, k_c, block_size, pool_stride, use_triton=use_triton
+        )
+        if fp32_matmul:
+            raw_scores = torch.matmul(q_pool.float(), k_pool.float().transpose(-1, -2))
+        else:
+            raw_scores = torch.matmul(q_pool, k_pool.transpose(-1, -2))
+        valid_subs = math.ceil(seq_len / sub_size)
+        if valid_subs < n_sub:
+            raw_scores[..., valid_subs:] = -1e4
+        probs_sub = torch.softmax(raw_scores * scale, dim=-1, dtype=torch.float32)
+        if valid_subs < n_sub:
+            probs_sub[..., valid_subs:, :] = 0.0
+        scores = torch.nn.functional.avg_pool2d(probs_sub, kernel_size=4, stride=4)
     else:
-        raw_scores = torch.matmul(q_pool, k_pool.transpose(-1, -2))
-    if split_offset > 0:
-        # Reduce 2x2 tile-aligned sub-blocks via hardware MaxPool2D -> [B, H, N_blk, N_blk].
-        scores = torch.nn.functional.max_pool2d(raw_scores, kernel_size=2, stride=2).float()
-    else:
-        scores = raw_scores if raw_scores.dtype == torch.float32 else raw_scores.float()
+        split_offset = (prefix_len % block_size) if (use_split2 and prefix_len > 0) else 0
+        q_pool, k_pool = _bsnd_qk_block_mean_pool(
+            q_c, k_c, block_size, pool_stride, split_offset=split_offset, use_triton=use_triton
+        )
+        if fp32_matmul:
+            raw_scores = torch.matmul(q_pool.float(), k_pool.float().transpose(-1, -2))
+        else:
+            raw_scores = torch.matmul(q_pool, k_pool.transpose(-1, -2))
+        if split_offset > 0:
+            # Reduce 2x2 tile-aligned sub-blocks via hardware MaxPool2D -> [B, H, N_blk, N_blk].
+            scores = torch.nn.functional.max_pool2d(raw_scores, kernel_size=2, stride=2).float()
+        else:
+            scores = raw_scores if raw_scores.dtype == torch.float32 else raw_scores.float()
 
-    eff_tridiag = bool(keep_tridiag and (prefix_len % block_size != 0))
     keep_k = max(1, min(num_blocks, math.ceil(num_blocks * (1.0 - sparsity))))
     if cdf_threshold < 1.0:
-        probs = torch.softmax(scores * scale, dim=-1)
+        if use_ypool4:
+            probs = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        else:
+            probs = torch.softmax(scores * scale, dim=-1)
         sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
         cumsum = torch.cumsum(sorted_probs, dim=-1)
         # Keep every block up to and including the first block crossing cdf_threshold,
@@ -479,13 +733,17 @@ def _estimate_mask_bsnd_pool(
         align32 = ((num_blocks + 31) // 32) * 32
         smask = torch.zeros((bsz, head_num, num_blocks, align32), dtype=torch.int8, device=q_c.device)
         smask.scatter_(-1, sorted_idx, cdf_keep.to(torch.int8))
-        if keep_diag or eff_tridiag:
-            diag_col, prev_col, next_col = _get_cached_diag_indices(num_blocks, q_c.device)
-            if keep_diag:
-                smask.scatter_(-1, diag_col.expand(bsz, head_num, num_blocks, 1), 1)
-            if eff_tridiag:
-                smask.scatter_(-1, prev_col.expand(bsz, head_num, num_blocks, 1), 1)
-                smask.scatter_(-1, next_col.expand(bsz, head_num, num_blocks, 1), 1)
+        nbr_cols = _get_cached_2d_neighbor_indices(
+            num_blocks,
+            q_c.device,
+            w_blk=w_blk,
+            pin_2d_mode=pin_2d_mode,
+            has_straddle=has_straddle,
+            keep_diag=keep_diag,
+            keep_tridiag=keep_tridiag,
+        )
+        if nbr_cols is not None:
+            smask.scatter_(-1, nbr_cols.expand(bsz, head_num, num_blocks, -1), 1)
         if n_txt_blocks > 0 and pin_text:
             smask[:, :, :, :n_txt_blocks] = 1
             if pin_text_rows:
@@ -502,7 +760,10 @@ def _estimate_mask_bsnd_pool(
         num_blocks,
         n_txt_blocks,
         keep_diag=keep_diag,
-        keep_tridiag=eff_tridiag,
+        keep_tridiag=keep_tridiag,
+        w_blk=w_blk,
+        pin_2d_mode=pin_2d_mode,
+        has_straddle=has_straddle,
         pin_text=pin_text,
         pin_text_rows=pin_text_rows,
     )
@@ -1478,14 +1739,27 @@ class RainFusionAttentionImpl(AttentionImpl):
             pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
             bsnd_pool_raw = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL", "0").strip()
             use_bsnd_pool = bsnd_pool_raw not in ("", "0", "false", "False")
-            bsnd_pool_stride = int(os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_STRIDE", "1") or "1")
+            bsnd_pool_mode = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_MODE", "ypool4").strip().lower()
+            bsnd_pool_pin2d = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_PIN2D", "7nbr").strip().lower()
+            bsnd_pool_stride = int(os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_STRIDE", "2") or "2")
             if bsnd_pool_stride <= 0 or _BLOCK_SIZE % bsnd_pool_stride != 0:
-                bsnd_pool_stride = 1
+                bsnd_pool_stride = 2
             bsnd_pool_triton = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_TRITON", "1") != "0"
             bsnd_pool_fp32 = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_FP32", "0") == "1"
             bsnd_pool_keep_diag = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_KEEP_DIAG", "1") != "0"
             bsnd_pool_split2 = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_SPLIT2", "1") != "0"
             bsnd_pool_tridiag = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_TRIDIAG", "1") != "0"
+
+            # Derive 2D block-row stride (w_blk = W_tok // 16 = 8 at 4K) when visual tokens are
+            # globally pre-permuted into 8x16 AdaBSA blocks so vertical y=256*k neighbors are pinned.
+            bsnd_pool_w_blk = 0
+            if pre_permuted_2d and video_spans_2d and len(video_spans_2d) == 1:
+                try:
+                    t_tok, h_tok, w_tok = _span_shape(video_spans_2d[0])
+                    if t_tok == 1 and h_tok % 8 == 0 and w_tok % 16 == 0 and w_tok >= 32:
+                        bsnd_pool_w_blk = w_tok // 16
+                except Exception:
+                    bsnd_pool_w_blk = 0
 
             smask = None
             sct = None
@@ -1536,7 +1810,10 @@ class RainFusionAttentionImpl(AttentionImpl):
                                 num_blocks,
                                 n_txt_blocks,
                                 keep_diag=bsnd_pool_keep_diag,
-                                keep_tridiag=(bsnd_pool_tridiag and (prefix_len % _BLOCK_SIZE != 0)),
+                                keep_tridiag=bsnd_pool_tridiag,
+                                w_blk=bsnd_pool_w_blk,
+                                pin_2d_mode=bsnd_pool_pin2d,
+                                has_straddle=(prefix_len % _BLOCK_SIZE != 0),
                                 pin_text=pin_text,
                                 pin_text_rows=pin_rows,
                             )
@@ -1575,6 +1852,9 @@ class RainFusionAttentionImpl(AttentionImpl):
                             n_txt_blocks=n_txt_blocks,
                             prefix_len=prefix_len,
                             pool_stride=bsnd_pool_stride,
+                            pool_mode=bsnd_pool_mode,
+                            w_blk=bsnd_pool_w_blk,
+                            pin_2d_mode=bsnd_pool_pin2d,
                             use_split2=bsnd_pool_split2,
                             use_triton=bsnd_pool_triton,
                             fp32_matmul=bsnd_pool_fp32,
