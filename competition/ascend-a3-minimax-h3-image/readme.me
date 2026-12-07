@@ -1,5 +1,26 @@
 # MiniMax-H3-Image Ascend A3 Optimization & Tuning Solution
 
+## 交付清单 (Deliverables Checklist)
+
+本私有模型仓包含昇腾 Atlas 800T A3 平台 `MiniMax-H3-Image`（`4096×4096` 文生图）完整评测与开源社区贡献交付物（全部采用 LF 换行，支持官方评测 `--model-dir` 参数一键启动）：
+
+| 交付文件 / 目录 | 说明 |
+| :--- | :--- |
+| **`README.md` / `readme.me`** | 字节一致的完整优化技术报告、21 补丁架构说明、4 轮消融实验记录、双语 CLIPScore/4K 清晰度验证与一键复现指南。 |
+| **`start.sh`** | 一键自动扩缩容启动脚本（支持 **`--model-dir <path>` / `--model-dir=<path>`**、默认官方端口 **`9098`**、自动幂等应用 21 项优化补丁、支持 1/2/4/8 卡 Ascend A3 自动拓扑调度）。 |
+| **`benchmark.output`** | 官方 30-Prompt `4096×4096` PNG 完整压测报告（`30/30` 成功，均值 **`7.019 s` / `3.52×`**，最小 `6.944 s`，吞吐 **`8.243 img/min`**）。 |
+| **`PR_REPORT.md` & `pr_report/`** | 「最佳社区贡献奖」参评报告，含 2 个已上线开源 PR（[`vllm-project/vllm-omni#11783`](https://github.com/vllm-project/vllm-omni/pull/11783) 与 [`Ascend/MindIE-SD#1048`](https://gitcode.com/Ascend/MindIE-SD/pull/1048) / 关联 Issue [`#555`](https://gitcode.com/Ascend/MindIE-SD/issues/555)）、3 个解耦待分批提交分支说明、MindIE-SD AscendC 修复补丁与复现脚本，以及 4K 同提示词对比图与加速趋势图。 |
+| **`apply_all_patches.sh`** | 幂等一键补丁管理工具（支持 `--repo <dir>` / `--apply` / `--check` / `--status` / `--revert`，兼容有/无 `.git` 目录），由 `start.sh` 启动前自动调用。 |
+| **`Dockerfile.competition`** | 基于官方基础镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 的可复现构建文件（构建期应用并 `py_compile` 校验全部 21 项补丁）。 |
+| **`patches/`** (`21` 个补丁) | 全部 21 个模块化优化补丁：`patches/pipeline/01..10`（10 个管线/通信/服务化补丁）+ `patches/kernels/01..11`（11 个昇腾算子/注意力/量化/VAE 补丁）。 |
+
+> **官方评测一键启动命令**：
+> ```bash
+> bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
+> ```
+
+---
+
 ## 1. Executive Summary
 
 This submission optimizes **MiniMax-H3-Image** (`MiniMaxAI/MiniMax-H3-Image`, official weights unmodified) on **Huawei Ascend Atlas 800T A3** (`2 × Ascend910_9382` dies, `61.27 GiB` usable HBM per die / `122.55 GiB` total) using **vLLM-Omni** (base commit `eb8b991`, CANN `9.2.1`, `torch 2.10.0`, `torch_npu 2.10.0.post7`, MindIE-SD) for **4096×4096 PNG** text-to-image generation over the OpenAI-compatible `POST /v1/images/generations` endpoint (`num_inference_steps=6`, `guidance_scale=1`, `generator_device=cpu`).
@@ -33,7 +54,7 @@ All competition artifacts are self-contained under `/workspace/work/deliverables
 
 | File / Directory | Description |
 | :--- | :--- |
-| `start.sh` | Production auto-scaling server launcher supporting **1 / 2 / 4 / 8 Ascend A3 dies** (`DP_SIZE=2` on 4/8 dies), **idempotent automatic 21-patch bootstrap** (`AUTO_APPLY_PATCHES=1` default, targeting `VLLM_OMNI_REPO=/vllm-workspace/vllm-omni`, skipped on `--dry-run`), official default weights path `/home/model_weights/MiniMax-H3-Image` (auto-falling back to `/workspace/MiniMax-H3-Image`), default official port **`9098`**, `MODE=turbo` (default locked Round 4 Champion), `MODE=fast` (conservative lossless-attention preset), `MODE=lossless` (100% BF16), MindIE-SD `ASCEND_CUSTOM_OPP_PATH`, CANN 9.2.1 tuning, and `--port` / `--mode` / `--model` / `--dry-run`. |
+| `start.sh` | Production auto-scaling server launcher supporting **`--model-dir <path>` / `--model-dir=<path>`** (plus `--model` / positional fallback), **1 / 2 / 4 / 8 Ascend A3 dies** (`DP_SIZE=2` on 4/8 dies), **idempotent automatic 21-patch bootstrap** (`AUTO_APPLY_PATCHES=1` default, targeting `VLLM_OMNI_REPO=/vllm-workspace/vllm-omni`, skipped on `--dry-run`), official default weights path `/home/model_weights/MiniMax-H3-Image` (auto-falling back to `/workspace/MiniMax-H3-Image`), default official port **`9098`**, `MODE=turbo` (default locked Round 4 Champion), `MODE=fast` (conservative lossless-attention preset), `MODE=lossless` (100% BF16), MindIE-SD `ASCEND_CUSTOM_OPP_PATH`, CANN 9.2.1 tuning, and `--port` / `--mode` / `--dry-run`. |
 | `README.md` & `readme.me` | Byte-identical engineering report, 21-patch architecture guide, full Round 1–4 experiment ledger, and reproduction instructions. |
 | `benchmark.output` | Complete official 30-prompt `4096×4096` competition benchmark report (`r4_final_30prompts_winner_t16`: `30/30` succeeded, **`7.019 s` mean E2E**, `min 6.944 s`, `stage_0_gen 6.803 s`, `218.376 s` total wall time, **`8.243 img/min` / `494.56 img/hr`**). |
 | `Dockerfile.competition` | Reproducible Docker image definition based on `quay.io/ascend/vllm-omni:minimax-h3-image-a3` that applies and `py_compile`-verifies all **21 patches** across **29 modified/added Python files** at build time. |
@@ -157,11 +178,11 @@ Independent evaluation conducted on CPU (`TORCH_DEVICE_BACKEND_AUTOLOAD=0`) usin
 
 ```bash
 # 1. One-command bootstrap & launch on a fresh or pre-patched eb8b991 container
-#    (auto-applies all 21 patches to /vllm-workspace/vllm-omni, auto-detects
-#    /home/model_weights/MiniMax-H3-Image or /workspace/MiniMax-H3-Image,
+#    (auto-applies all 21 patches to /vllm-workspace/vllm-omni, accepts --model-dir
+#    or auto-detects /home/model_weights/MiniMax-H3-Image / /workspace/MiniMax-H3-Image,
 #    and auto-scales across 1/2/4/8 Ascend A3 dies on default PORT=9098):
 cd /workspace/work/deliverables
-bash start.sh /home/model_weights/MiniMax-H3-Image
+bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 # Optional: manually inspect/check patch status beforehand
 bash apply_all_patches.sh --repo /vllm-workspace/vllm-omni --status
@@ -172,25 +193,25 @@ bash apply_all_patches.sh --repo /vllm-workspace/vllm-omni --status
 ```bash
 # Default Round 4 Final Champion (MODE=turbo, PORT=9098, 7.019s c=1 / 6.809s c=2 on 2 dies;
 # auto-scales 2->USP2, 4->USP4, 8->USP8):
-bash start.sh /home/model_weights/MiniMax-H3-Image
+bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
-# Custom port override (via --port or PORT=...):
-bash start.sh /home/model_weights/MiniMax-H3-Image --port 8000
+# Custom port override (via --port / --port= or PORT=...):
+bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image --port 8000
 
 # Skip auto-patch bootstrap if running against a pre-patched custom checkout:
-AUTO_APPLY_PATCHES=0 bash start.sh /home/model_weights/MiniMax-H3-Image
+AUTO_APPLY_PATCHES=0 bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 # Conservative lossless-attention preset (MODE=fast, 100% dense Step-0 + full R4 lossless stack):
-MODE=fast bash start.sh /home/model_weights/MiniMax-H3-Image
+MODE=fast bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 # 100% lossless BF16 track (MODE=lossless, zero quantization/sparsity):
-MODE=lossless bash start.sh /home/model_weights/MiniMax-H3-Image
+MODE=lossless bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 # High-throughput data-parallel serving on 4 or 8 A3 dies (e.g., 8 dies -> DP=2 x USP=4):
-DP_SIZE=2 bash start.sh /home/model_weights/MiniMax-H3-Image
+DP_SIZE=2 bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 # Dry-run inspection without touching NPUs or mutating /vllm-workspace/vllm-omni:
-NUM_NPUS=4 bash start.sh --dry-run
+NUM_NPUS=4 bash start.sh --dry-run --model-dir /home/model_weights/MiniMax-H3-Image
 ```
 
 ### Option B: Build Reproducible Competition Docker Image

@@ -21,12 +21,15 @@
 #                       + Zero-Precopy Reverse A2A + Fused Eager BF16_NZ VAE (B=37)
 #                       + DiT block-boundary fusion + AdaLN CPU offload + Fused Streaming PNG+b64
 #
+# Usage:
+#   bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image [--port 9098] [--mode turbo|fast|lossless] [--dry-run]
+#
 # Key environment overrides:
-#   MODEL_PATH        Path to MiniMax-H3-Image weights (or pass as $1 / --model)
+#   MODEL_PATH / MODEL_DIR  Path to MiniMax-H3-Image weights (or pass --model-dir / --model / $1)
 #   SERVED_MODEL_NAME OpenAI served model name (default: MiniMaxAI/MiniMax-H3-Image)
-#   HOST / PORT       Bind host/port (default: 0.0.0.0 / 9098; or pass --port)
+#   HOST / PORT       Bind host/port (default: 0.0.0.0 / 9098; or pass --port / --port=)
 #   NUM_NPUS          Override detected Ascend die count (1, 2, 4, or 8)
-#   MODE              turbo (default) | fast | lossless
+#   MODE              turbo (default) | fast | lossless (or pass --mode / --mode=)
 #   AUTO_APPLY_PATCHES 1 to idempotently apply bundled 21 patches before launch (default: 1; skipped on --dry-run)
 #   VLLM_OMNI_REPO    Target vllm-omni repo for auto-patch bootstrap (default: /vllm-workspace/vllm-omni)
 #   ADABSA_SPARSITY   Fallback AdaBSA 2D sparsity (default: 0.85)
@@ -66,8 +69,29 @@ done
 set -euo pipefail
 
 # --- 2. Resolve model path & runtime defaults ---
+usage() {
+  cat <<'EOF'
+Usage:
+  bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image [options]
+
+Options:
+  --model-dir <path> | --model-dir=<path>   Path to official MiniMax-H3-Image weights
+  --model <path>     | --model=<path>       Alias for --model-dir
+  --model-path <path>| --model-path=<path>  Alias for --model-dir
+  --port <port>      | --port=<port>        HTTP bind port (default: 9098)
+  --host <host>      | --host=<host>        HTTP bind host (default: 0.0.0.0)
+  --mode <mode>      | --mode=<mode>        turbo (default) | fast | lossless
+  --dry-run                                 Print resolved launch command without starting server
+  -h, --help                                Show this help message
+EOF
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -76,13 +100,41 @@ while [[ $# -gt 0 ]]; do
       PORT="${2:?--port requires a value}"
       shift 2
       ;;
+    --port=*)
+      PORT="${1#--port=}"
+      shift
+      ;;
+    --host)
+      HOST="${2:?--host requires a value}"
+      shift 2
+      ;;
+    --host=*)
+      HOST="${1#--host=}"
+      shift
+      ;;
     --mode)
       MODE="${2:?--mode requires a value}"
       shift 2
       ;;
-    --model|--model-path)
-      MODEL_PATH="${2:?--model requires a value}"
+    --mode=*)
+      MODE="${1#--mode=}"
+      shift
+      ;;
+    --model-dir|--model|--model-path)
+      MODEL_PATH="${2:?$1 requires a value}"
       shift 2
+      ;;
+    --model-dir=*)
+      MODEL_PATH="${1#--model-dir=}"
+      shift
+      ;;
+    --model=*)
+      MODEL_PATH="${1#--model=}"
+      shift
+      ;;
+    --model-path=*)
+      MODEL_PATH="${1#--model-path=}"
+      shift
       ;;
     *)
       if [[ -z "${MODEL_PATH:-}" ]]; then
@@ -93,7 +145,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-MODEL_PATH="${MODEL_PATH:-${MODEL:-}}"
+MODEL_PATH="${MODEL_PATH:-${MODEL_DIR:-${MODEL:-}}}"
 if [[ -z "${MODEL_PATH}" ]]; then
   for cand in \
     /home/model_weights/MiniMax-H3-Image \
