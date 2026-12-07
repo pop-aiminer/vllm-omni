@@ -2,7 +2,7 @@
 # Auto-scaling launcher for optimized MiniMax-H3-Image on Huawei Ascend A3 (1/2/4/8 dies).
 #
 # Modes (env MODE or --mode):
-#   turbo    (default): Round 4 Final Competition Champion (21-patch stack, 100% lossless vs R3):
+#   turbo    (default): Round 4 Final Competition Champion (22-patch stack, 100% lossless vs R3):
 #                       Online INT8 DiT (INT8_NZ nk_t) + Global 1-Time 2D AdaBSA (Native BSND,
 #                       stride=8, multi-block text pinning, Step-0 Hybrid L6..44=0.75 with CANN 9.2.1
 #                       npu_block_sparse_attention refresh, Layer-Diff 1-4:0-21=0.90/21-50=0.85,
@@ -22,15 +22,17 @@
 #                       + DiT block-boundary fusion + AdaLN CPU offload + Fused Streaming PNG+b64
 #
 # Usage:
-#   bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image [--port 9098] [--mode turbo|fast|lossless] [--dry-run]
+#   bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image [--port 18089] [--mode turbo|fast|lossless] [--dry-run]
 #
 # Key environment overrides:
 #   MODEL_PATH / MODEL_DIR  Path to MiniMax-H3-Image weights (or pass --model-dir / --model / $1)
 #   SERVED_MODEL_NAME OpenAI served model name (default: MiniMaxAI/MiniMax-H3-Image)
-#   HOST / PORT       Bind host/port (default: 0.0.0.0 / 9098; or pass --port / --port=)
+#   HOST / PORT       Bind host/port (default: 0.0.0.0 / 18089; or pass --port / --port=)
+#   INIT_TIMEOUT      Orchestrator startup timeout in seconds (default: 1800)
+#   STAGE_INIT_TIMEOUT Per-stage startup timeout in seconds (default: 1800)
 #   NUM_NPUS          Override detected Ascend die count (1, 2, 4, or 8)
 #   MODE              turbo (default) | fast | lossless (or pass --mode / --mode=)
-#   AUTO_APPLY_PATCHES 1 to idempotently apply bundled 21 patches before launch (default: 1; skipped on --dry-run)
+#   AUTO_APPLY_PATCHES 1 to idempotently apply bundled 22 patches before launch (default: 1; skipped on --dry-run)
 #   VLLM_OMNI_REPO    Target vllm-omni repo for auto-patch bootstrap (default: /vllm-workspace/vllm-omni)
 #   ADABSA_SPARSITY   Fallback AdaBSA 2D sparsity (default: 0.85)
 #   ADABSA_STRIDE     AdaBSA 2D block-estimate stride (MUST stay 8; stride=16 hits MindIE-SD OOB)
@@ -78,7 +80,7 @@ Options:
   --model-dir <path> | --model-dir=<path>   Path to official MiniMax-H3-Image weights
   --model <path>     | --model=<path>       Alias for --model-dir
   --model-path <path>| --model-path=<path>  Alias for --model-dir
-  --port <port>      | --port=<port>        HTTP bind port (default: 9098)
+  --port <port>      | --port=<port>        HTTP bind port (default: 18089)
   --host <host>      | --host=<host>        HTTP bind host (default: 0.0.0.0)
   --mode <mode>      | --mode=<mode>        turbo (default) | fast | lossless
   --dry-run                                 Print resolved launch command without starting server
@@ -163,7 +165,9 @@ MODEL_PATH="${MODEL_PATH:-/home/model_weights/MiniMax-H3-Image}"
 
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-MiniMaxAI/MiniMax-H3-Image}"
 HOST="${HOST:-0.0.0.0}"
-PORT="${PORT:-9098}"
+PORT="${PORT:-18089}"
+INIT_TIMEOUT="${INIT_TIMEOUT:-1800}"
+STAGE_INIT_TIMEOUT="${STAGE_INIT_TIMEOUT:-1800}"
 MODE="${MODE:-turbo}"
 DRY_RUN="${DRY_RUN:-0}"
 VLLM_BIN="${VLLM_BIN:-vllm}"
@@ -226,7 +230,7 @@ export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:Tru
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-3600}"
-export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-600}"
+export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-1800}"
 
 # Critical: keep ASCEND_LAUNCH_BLOCKING and CPU_AFFINITY_CONF UNSET!
 # CPU_AFFINITY_CONF=1 restricts APIServer's PNG + pybase64 worker pool
@@ -255,6 +259,8 @@ export VLLM_OMNI_VAE_DTYPE="${VLLM_OMNI_VAE_DTYPE:-bf16}"
 export VLLM_OMNI_IMAGE_STREAM_JSON="${VLLM_OMNI_IMAGE_STREAM_JSON:-1}"
 export VLLM_OMNI_SHM_PIL_IPC="${VLLM_OMNI_SHM_PIL_IPC:-0}"
 export VLLM_OMNI_PNG_THREADS="${VLLM_OMNI_PNG_THREADS:-16}"
+export VLLM_OMNI_COORDINATED_WEIGHT_LOAD="${VLLM_OMNI_COORDINATED_WEIGHT_LOAD:-1}"
+export VLLM_OMNI_WEIGHT_LOAD_WINDOW="${VLLM_OMNI_WEIGHT_LOAD_WINDOW:-4}"
 
 # --- 5. Topology & mode selection (auto-scales cleanly for 1 / 2 / 4 / 8 A3 dies) ---
 EXTRA_FLAGS=()
@@ -282,7 +288,7 @@ if [[ "${MODE}" == "turbo" || "${MODE}" == "fast" ]]; then
   export VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS="${OVERLAP_CHUNKS}"
 
   if [[ "${MODE}" == "turbo" ]]; then
-    # Locked Round 4 Final Competition Champion (21-patch stack, 100% lossless vs R3):
+    # Locked Round 4 Final Competition Champion (22-patch stack, 100% lossless vs R3):
     # Step-0 Hybrid (L0..5 & L45..49 dense LaserAttn, L6..44 AdaBSA 0.75 + CANN 9.2.1
     # npu_block_sparse_attention refresh) + Layer-Diff Sparsity (L0..20=0.90/0.88,
     # L21..49=0.85 crisp) + MASK_REUSE="0-21:1;21-50:1,3" + Step-5-fresh L0..20
@@ -374,6 +380,8 @@ CMD=(
   --usp "${USP_SIZE}"
   --text-encoder-tp-size "${TE_TP_SIZE}"
   --enforce-eager
+  --init-timeout "${INIT_TIMEOUT}"
+  --stage-init-timeout "${STAGE_INIT_TIMEOUT}"
   --additional-config "${ADDITIONAL_CFG}"
   "${EXTRA_FLAGS[@]}"
 )
@@ -398,7 +406,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   exit 0
 fi
 
-# --- 6. Idempotent 21-patch auto-bootstrap (applies missing patches on fresh eb8b991 containers) ---
+# --- 6. Idempotent 22-patch auto-bootstrap (applies missing patches on fresh eb8b991 containers) ---
 if [[ "${AUTO_APPLY_PATCHES}" == "1" ]]; then
   if [[ -f "${PATCH_SCRIPT}" && -d "${VLLM_OMNI_REPO}" ]]; then
     echo "=== Auto-Patch Bootstrap (${PATCH_SCRIPT} --repo ${VLLM_OMNI_REPO} --apply) ==="

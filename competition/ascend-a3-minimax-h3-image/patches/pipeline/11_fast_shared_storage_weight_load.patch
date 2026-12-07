@@ -1,0 +1,388 @@
+diff --git a/vllm_omni/diffusion/model_loader/diffusers_loader.py b/vllm_omni/diffusion/model_loader/diffusers_loader.py
+index 15cd5bf..09ac4b3 100644
+--- a/vllm_omni/diffusion/model_loader/diffusers_loader.py
++++ b/vllm_omni/diffusion/model_loader/diffusers_loader.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++import concurrent.futures
+ import contextlib
+ import dataclasses
+ import fnmatch
+@@ -7,6 +8,7 @@ import glob
+ import json
+ import os
+ import re
++import socket
+ import time
+ from collections.abc import Callable, Generator, Iterable, Sequence
+ from pathlib import Path
+@@ -165,6 +167,133 @@ def _is_distributed_rank_zero() -> bool:
+     )
+ 
+ 
++def _coordinated_weight_load_enabled() -> bool:
++    return os.getenv("VLLM_OMNI_COORDINATED_WEIGHT_LOAD", "1").strip().lower() not in (
++        "",
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _weight_load_fadv_dontneed_enabled() -> bool:
++    return os.getenv("VLLM_OMNI_WEIGHT_LOAD_FADV_DONTNEED", "1").strip().lower() not in (
++        "",
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _fadvise_file(path: str, advice: int) -> None:
++    if not hasattr(os, "posix_fadvise"):
++        return
++    fd = -1
++    try:
++        fd = os.open(path, os.O_RDONLY)
++        os.posix_fadvise(fd, 0, 0, advice)
++    except OSError:
++        pass
++    finally:
++        if fd >= 0:
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++
++
++def _prewarm_safetensors_file(path: str, keep_keys: list[str] | None) -> None:
++    """Populate the Linux OS page cache sequentially for needed byte ranges only."""
++    try:
++        if keep_keys is None:
++            _fadvise_file(path, getattr(os, "POSIX_FADV_SEQUENTIAL", 2))
++            buf = bytearray(8 * 1024 * 1024)
++            with open(path, "rb") as fh:
++                while fh.readinto(buf):
++                    pass
++        else:
++            from safetensors import safe_open
++
++            keep_set = set(keep_keys)
++            with safe_open(path, framework="pt", device="cpu") as handle:
++                for name in handle.keys():  # noqa: SIM118
++                    if name in keep_set:
++                        _ = handle.get_tensor(name)
++    except OSError:
++        pass
++
++
++def _plan_pruned_safetensors_shards(
++    hf_folder: str,
++    sorted_files: list[str],
++    model: nn.Module | None,
++    source: "DiffusersPipelineLoader.ComponentSource",
++    has_adapter: bool,
++) -> tuple[list[str], dict[str, list[str] | None], list[str]]:
++    """Skip 100%-unused checkpoint shards and filter dropped keys using safetensors index."""
++    default_keep: dict[str, list[str] | None] = {f: None for f in sorted_files}
++    if model is None or has_adapter or not source.prefix:
++        return sorted_files, default_keep, []
++
++    comp_name = source.prefix.rstrip(".")
++    comp = getattr(model, comp_name, None)
++    map_fn = getattr(comp, "_map_weight_name", None)
++    if not callable(map_fn):
++        return sorted_files, default_keep, []
++
++    serialized_map = getattr(getattr(comp, "quant_config", None), "weight_map", None)
++    if not isinstance(serialized_map, dict):
++        serialized_map = {}
++
++    weight_map: dict[str, str] | None = None
++    for index_name in SAFETENSORS_INDEX_FILES:
++        index_path = os.path.join(hf_folder, index_name)
++        if os.path.isfile(index_path):
++            try:
++                with open(index_path, encoding="utf-8") as fh:
++                    parsed = json.load(fh)
++                wm = parsed.get("weight_map") if isinstance(parsed, dict) else None
++                if isinstance(wm, dict) and wm:
++                    weight_map = wm
++                    break
++            except Exception:
++                return sorted_files, default_keep, []
++
++    if not weight_map:
++        return sorted_files, default_keep, []
++
++    by_base: dict[str, list[str]] = {}
++    for tensor_name, shard_rel in weight_map.items():
++        if isinstance(tensor_name, str) and isinstance(shard_rel, str):
++            by_base.setdefault(os.path.basename(shard_rel), []).append(tensor_name)
++
++    active_shards: list[str] = []
++    shard_keep_keys: dict[str, list[str] | None] = {}
++    skipped_shards: list[str] = []
++    for st_file in sorted_files:
++        base = os.path.basename(st_file)
++        keys = by_base.get(base)
++        if not keys:
++            active_shards.append(st_file)
++            shard_keep_keys[st_file] = None
++            continue
++        kept = [k for k in keys if (serialized_map and k in serialized_map) or map_fn(k) is not None]
++        if not kept:
++            skipped_shards.append(base)
++        elif len(kept) < len(keys):
++            active_shards.append(st_file)
++            shard_keep_keys[st_file] = kept
++        else:
++            active_shards.append(st_file)
++            shard_keep_keys[st_file] = None
++
++    if not active_shards:
++        return sorted_files, default_keep, []
++    return active_shards, shard_keep_keys, skipped_shards
++
++
+ @dataclasses.dataclass(frozen=True)
+ class _HSDPLoadRoot:
+     name: str
+@@ -227,6 +356,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+         self._hwr_state: dict[str, object] | None = None
+         self._last_load_request: dict[str, object] | None = None
+         self._force_canonical_load = False
++        self._coord_load_ctx: tuple[Any, bool, int, set[tuple[str, str | None, str]]] | None = None
+ 
+     def take_host_weight_plan(self) -> HostWeightPlan | None:
+         """Transfer the loader-produced plan to the offload backend."""
+@@ -381,13 +511,114 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+ 
+         return str(hf_folder), hf_weights_files, use_safetensors
+ 
++    def _resolve_source_coord(
++        self,
++        source: "ComponentSource",
++        model: nn.Module | None,
++    ) -> tuple[Any, bool, int]:
++        if self._coord_load_ctx is not None:
++            cpu_group, is_local_leader, world_size, shared_sigs = self._coord_load_ctx
++            sig = (str(source.model_or_path), source.subfolder, source.prefix)
++            if sig in shared_sigs:
++                return cpu_group, is_local_leader, world_size
++            if source.prefix == "text_encoder." and model is not None:
++                te_group = getattr(model, "text_encoder_group", None)
++                te_cpu = getattr(te_group, "cpu_group", None)
++                te_ws = int(getattr(te_group, "world_size", 1)) if te_group is not None else 1
++                if te_cpu is not None and te_ws > 1:
++                    te_local_rank = int(getattr(te_group, "local_rank", 0))
++                    return te_cpu, te_local_rank == 0, te_ws
++        return None, True, 1
++
++    def _coordinated_safetensors_weights_iterator(
++        self,
++        active_shards: list[str],
++        shard_keep_keys: dict[str, list[str] | None],
++        skipped_shards: list[str],
++        num_threads: int,
++        source_prefix: str,
++        coord_group: Any,
++        is_local_leader: bool,
++        group_size: int,
++    ) -> Generator[tuple[str, torch.Tensor], None, None]:
++        """Windowed rank-0 multi-brick page-cache loader with bounded RSS & DONTNEED reclaim."""
++        from safetensors import safe_open
++        from tqdm.auto import tqdm
++
++        threads = max(1, int(num_threads))
++        window_env = os.getenv("VLLM_OMNI_WEIGHT_LOAD_WINDOW", "").strip()
++        window_size = int(window_env) if window_env.isdigit() and int(window_env) >= 1 else threads
++        fadv_dontneed = _weight_load_fadv_dontneed_enabled()
++        partial_count = sum(1 for v in shard_keep_keys.values() if v is not None)
++
++        if _is_distributed_rank_zero():
++            logger.info(
++                "Coordinated weight loader (%s): %d/%d shards active (%d skipped%s, %d partial; "
++                "window=%d, threads=%d, group_size=%d)",
++                source_prefix or "<root>",
++                len(active_shards),
++                len(active_shards) + len(skipped_shards),
++                len(skipped_shards),
++                f": {skipped_shards}" if skipped_shards else "",
++                partial_count,
++                window_size,
++                threads,
++                group_size,
++            )
++
++        use_pbar = bool(self.load_config.use_tqdm_on_load) and _is_distributed_rank_zero()
++        pbar = tqdm(
++            total=len(active_shards),
++            desc=f"Coordinated loading shards ({source_prefix.rstrip('.') or 'root'})",
++            disable=not use_pbar,
++        )
++        try:
++            for start in range(0, len(active_shards), window_size):
++                window = active_shards[start : start + window_size]
++                if is_local_leader:
++                    workers = min(threads, len(window))
++                    if workers > 1:
++                        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
++                            futs = [ex.submit(_prewarm_safetensors_file, sf, shard_keep_keys.get(sf)) for sf in window]
++                            for fut in futs:
++                                fut.result()
++                    else:
++                        for sf in window:
++                            _prewarm_safetensors_file(sf, shard_keep_keys.get(sf))
++
++                if coord_group is not None:
++                    torch.distributed.barrier(group=coord_group)
++
++                for st_file in window:
++                    keep_keys = shard_keep_keys.get(st_file)
++                    with safe_open(st_file, framework="pt", device="cpu") as handle:
++                        if keep_keys is None:
++                            for name in handle.keys():  # noqa: SIM118
++                                yield name, handle.get_tensor(name)
++                        else:
++                            keep_set = set(keep_keys)
++                            for name in handle.keys():  # noqa: SIM118
++                                if name in keep_set:
++                                    yield name, handle.get_tensor(name)
++                    pbar.update(1)
++
++                if coord_group is not None:
++                    torch.distributed.barrier(group=coord_group)
++
++                if is_local_leader and fadv_dontneed:
++                    dontneed = getattr(os, "POSIX_FADV_DONTNEED", 4)
++                    for st_file in window:
++                        _fadvise_file(st_file, dontneed)
++        finally:
++            pbar.close()
++
+     def _get_weights_iterator(
+         self,
+         source: "ComponentSource",
+         model: nn.Module | None = None,
+     ) -> Generator[tuple[str, torch.Tensor], None, None]:
+         """Get an iterator for the model weights based on the load format."""
+-        _, hf_weights_files, use_safetensors = self._prepare_weights(
++        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
+             source.model_or_path,
+             source.subfolder,
+             source.revision,
+@@ -400,15 +631,36 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+             and getattr(self.od_config, "enable_multithread_weight_load", False)
+             and self.load_config.safetensors_load_strategy != "torchao"
+         )
++        checkpoint_adapter = self._get_checkpoint_adapter(model, source, use_safetensors) if model is not None else None
+         if use_multithread:
+             num_threads = getattr(self.od_config, "num_weight_load_threads", 4)
+             # Keep deterministic shard order before passing to vLLM helper.
+             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
+-            weights_iterator = multi_thread_safetensors_weights_iterator(
+-                sorted_hf_weights_files,
+-                self.load_config.use_tqdm_on_load,
+-                max_workers=num_threads,
+-            )
++            if _coordinated_weight_load_enabled():
++                active_shards, shard_keep_keys, skipped_shards = _plan_pruned_safetensors_shards(
++                    hf_folder,
++                    sorted_hf_weights_files,
++                    model,
++                    source,
++                    has_adapter=checkpoint_adapter is not None,
++                )
++                coord_group, is_local_leader, group_size = self._resolve_source_coord(source, model)
++                weights_iterator = self._coordinated_safetensors_weights_iterator(
++                    active_shards=active_shards,
++                    shard_keep_keys=shard_keep_keys,
++                    skipped_shards=skipped_shards,
++                    num_threads=num_threads,
++                    source_prefix=source.prefix,
++                    coord_group=coord_group,
++                    is_local_leader=is_local_leader,
++                    group_size=group_size,
++                )
++            else:
++                weights_iterator = multi_thread_safetensors_weights_iterator(
++                    sorted_hf_weights_files,
++                    self.load_config.use_tqdm_on_load,
++                    max_workers=num_threads,
++                )
+         elif not use_safetensors:
+             # PyTorch pickles (.bin/.pt/.pth); torchao-serialized checkpoints take this path too.
+             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
+@@ -444,10 +696,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+             self.counter_before_loading_weights = time.perf_counter()
+         # Apply the prefix.
+         prefixed_weights_iterator = ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
+-        if model is not None:
+-            checkpoint_adapter = self._get_checkpoint_adapter(model, source, use_safetensors)
+-            if checkpoint_adapter is not None:
+-                return checkpoint_adapter.adapt(prefixed_weights_iterator)
++        if checkpoint_adapter is not None:
++            return checkpoint_adapter.adapt(prefixed_weights_iterator)
+         return prefixed_weights_iterator
+ 
+     def _get_source_quant_config(self, source: "ComponentSource") -> object | None:
+@@ -470,6 +720,39 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+             use_safetensors=use_safetensors,
+         )
+ 
++    def _build_coord_load_ctx(
++        self,
++        sources: Sequence["ComponentSource"],
++    ) -> tuple[Any, bool, int, set[tuple[str, str | None, str]]] | None:
++        if not _coordinated_weight_load_enabled():
++            return None
++        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
++            return None
++        try:
++            from vllm_omni.diffusion.distributed.parallel_state import get_world_group
++
++            world_group = get_world_group()
++            world_size = int(world_group.world_size)
++            if world_size <= 1:
++                return None
++            cpu_group = getattr(world_group, "cpu_group", None)
++            if cpu_group is None:
++                return None
++            rank = int(world_group.rank_in_group)
++            my_host = socket.gethostname()
++            my_sigs = tuple((str(s.model_or_path), s.subfolder, s.prefix) for s in sources)
++            gathered: list[Any] = [None] * world_size
++            torch.distributed.all_gather_object(gathered, (my_host, my_sigs), group=cpu_group)
++            local_ranks = [r for r, item in enumerate(gathered) if item[0] == my_host]
++            is_local_leader = rank == min(local_ranks)
++            shared_sigs = set(my_sigs)
++            for _, sigs in gathered:
++                shared_sigs.intersection_update(sigs)
++            return cpu_group, is_local_leader, world_size, shared_sigs
++        except Exception as exc:
++            logger.warning("Disabling cross-rank coordinated weight loading: %s", exc)
++            return None
++
+     def get_all_weights(
+         self,
+         model: nn.Module,
+@@ -477,8 +760,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+     ) -> Generator[tuple[str, torch.Tensor], None, None]:
+         if sources is None:
+             sources = self._get_weight_sources(model)
+-        for source in sources:
+-            yield from self._get_weights_iterator(source, model=model)
++        prev_ctx = self._coord_load_ctx
++        self._coord_load_ctx = self._build_coord_load_ctx(sources)
++        try:
++            for source in sources:
++                yield from self._get_weights_iterator(source, model=model)
++        finally:
++            self._coord_load_ctx = prev_ctx
+ 
+     @staticmethod
+     def _stream_online_quant_weights_to_cpu(

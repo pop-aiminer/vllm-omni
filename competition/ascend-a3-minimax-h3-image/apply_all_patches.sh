@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Apply, verify, check status of, or revert all 21 Ascend A3 MiniMax-H3-Image
-# optimization patches (pipeline/01..10 + kernels/01..11) against vLLM-Omni (base eb8b991).
+# Apply, verify, check status of, or revert all 22 Ascend A3 MiniMax-H3-Image
+# optimization patches (pipeline/01..11 + kernels/01..11) against vLLM-Omni (base eb8b991).
 #
 # Usage:
 #   bash apply_all_patches.sh [--repo <vllm-omni-dir>] [--apply|--check|--status|--revert]
@@ -18,9 +18,9 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
 PATCH_ROOT="${SCRIPT_DIR}/patches"
 
-# Exact verified application order (21 patches on base commit eb8b991):
+# Exact verified application order (22 patches on base commit eb8b991):
 #   pipeline/01..06 -> kernels/01..06 -> pipeline/07 -> kernels/07..09
-#   -> pipeline/08 -> kernels/10 -> pipeline/09 -> pipeline/10 -> kernels/11.
+#   -> pipeline/08 -> kernels/10 -> pipeline/09 -> pipeline/10 -> kernels/11 -> pipeline/11.
 # Note: kernels/01b is intentionally omitted because pipeline/03 already adds
 # minimax_h3_publish_denoise_progress() to pipeline_minimax_h3_image.py.
 ALL_PATCHES=(
@@ -45,6 +45,7 @@ ALL_PATCHES=(
   "pipeline/09_serving_shm_pil_and_pooled_http_buf.patch"
   "pipeline/10_npu_fused_qk_rope_wire_and_shm_ring.patch"
   "kernels/11_npu_fused_triton_qk_norm_rope96_and_bsa_refresh.patch"
+  "pipeline/11_fast_shared_storage_weight_load.patch"
 )
 
 ACTION="--apply"
@@ -113,7 +114,7 @@ case "${ACTION}" in
   --status|status)
     echo "=== Target repo: ${REPO_DIR} ==="
     git -c safe.directory='*' -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || echo "(non-git directory)"
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all21_status.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all22_status.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     declare -A STATES
@@ -136,42 +137,47 @@ case "${ACTION}" in
   --check|check)
     # Verify full sequential application in an isolated temporary sandbox
     # without mutating REPO_DIR.
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all21_check.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all22_check.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     for rel in "${ALL_PATCHES[@]}"; do
       echo "[CHECK] ${rel}"
       git -c safe.directory='*' -C "${TMP_DIR}" apply "${PATCH_ROOT}/${rel}"
     done
-    echo "ALL 21 PATCHES CHECKED CLEANLY."
+    echo "ALL ${#ALL_PATCHES[@]} PATCHES CHECKED CLEANLY."
     ;;
 
   --apply|apply)
-    # Idempotency check: if all 21 reverse cleanly in a sandbox, nothing to do.
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all21_idemp.XXXXXX")"
+    # Stack-aware idempotency check in an isolated sandbox: detects both full
+    # 22/22 application and partial/incremental upgrades (e.g. 21/22 -> 22/22).
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all22_idemp.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
-    ALL_ALREADY=1
+    declare -A ALREADY_APPLIED
+    APPLIED_COUNT=0
     for (( i=${#ALL_PATCHES[@]}-1; i>=0; i-- )); do
-      if ! git -c safe.directory='*' -C "${TMP_DIR}" apply --reverse "${PATCH_ROOT}/${ALL_PATCHES[$i]}" 2>/dev/null; then
-        ALL_ALREADY=0
-        break
+      rel="${ALL_PATCHES[$i]}"
+      if git -c safe.directory='*' -C "${TMP_DIR}" apply --reverse "${PATCH_ROOT}/${rel}" 2>/dev/null; then
+        ALREADY_APPLIED["${rel}"]=1
+        APPLIED_COUNT=$((APPLIED_COUNT + 1))
+      else
+        ALREADY_APPLIED["${rel}"]=0
       fi
     done
-    if [[ "${ALL_ALREADY}" == "1" ]]; then
-      echo "ALL 21 PATCHES ALREADY APPLIED."
+    if [[ "${APPLIED_COUNT}" == "${#ALL_PATCHES[@]}" ]]; then
+      echo "ALL ${#ALL_PATCHES[@]} PATCHES ALREADY APPLIED."
       exit 0
     fi
     for rel in "${ALL_PATCHES[@]}"; do
       p="${PATCH_ROOT}/${rel}"
-      if repo_git_apply --reverse --check "${p}" 2>/dev/null; then
+      if [[ "${ALREADY_APPLIED[${rel}]}" == "1" ]] || repo_git_apply --reverse --check "${p}" 2>/dev/null; then
         echo "[SKIP ALREADY APPLIED] ${rel}"
       else
         echo "[APPLY] ${rel}"
         repo_git_apply "${p}"
       fi
     done
-    echo "ALL 21 PATCHES APPLIED CLEANLY."
+    echo "ALL ${#ALL_PATCHES[@]} PATCHES APPLIED CLEANLY."
     ;;
 
   --revert|revert)
@@ -185,7 +191,7 @@ case "${ACTION}" in
         echo "[SKIP NOT APPLIED] ${rel}"
       fi
     done
-    echo "ALL 21 PATCHES REVERTED."
+    echo "ALL ${#ALL_PATCHES[@]} PATCHES REVERTED."
     ;;
 
   *)

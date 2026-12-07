@@ -1,0 +1,278 @@
+diff --git a/csrc/ops/sparse_block_estimate/op_host/sparse_block_estimate_tiling.cpp b/csrc/ops/sparse_block_estimate/op_host/sparse_block_estimate_tiling.cpp
+index 597be81..b7990c9 100644
+--- a/csrc/ops/sparse_block_estimate/op_host/sparse_block_estimate_tiling.cpp
++++ b/csrc/ops/sparse_block_estimate/op_host/sparse_block_estimate_tiling.cpp
+@@ -40,8 +40,10 @@ constexpr uint32_t MAX_K_SEQUENCE = 425984U;
+ 
+ namespace optiling {
+ constexpr uint32_t NUM_2 = 2;
+-int32_t SINGLE_CORE_MBASE = 128;
+-int32_t SINGLE_CORE_NBASE = 1024;
++constexpr int32_t DEFAULT_SINGLE_CORE_MBASE = 128;
++constexpr int32_t DEFAULT_SINGLE_CORE_NBASE = 1024;
++constexpr uint32_t MIN_REDUCE_SIZE = 16U;
++constexpr uint32_t MIN_SPARSE_SIZE = 128U;
+ 
+ constexpr uint32_t ACTUAL_SEQ_Q_INDEX = 2;
+ constexpr uint32_t ACTUAL_SEQ_KV_INDEX = 3;
+@@ -71,8 +73,8 @@ void PromptFlashAttentionSplitNSNew(SparseBlockEstimateTilingData &tiling, uint3
+     SparseBlockEstimateSeqParams *seqParams = &tiling.sparseBlockEstimateSeqParams;
+ 
+     uint32_t arrayLen = tiling.get_batchSize(); // batch size
+-    uint32_t sOuterSize = SINGLE_CORE_MBASE * tiling.get_stride();
+-    uint32_t sInnerSize = SINGLE_CORE_NBASE * tiling.get_stride();
++    uint32_t sOuterSize = tiling.get_sOuterFactor() * tiling.get_stride();
++    uint32_t sInnerSize = tiling.get_sInnerFactor() * tiling.get_stride();
+ 
+     std::vector<uint32_t> sInnerLoopTimes(static_cast<size_t>(arrayLen), 0U);
+     std::vector<uint32_t> sOuterBlockNums(static_cast<size_t>(arrayLen), 0U);
+@@ -287,7 +289,13 @@ ge::graphStatus SparseBlockEstimateTilingFunc(gert::TilingContext *context) {
+     tiling.set_threshold(*attrs->GetAttrPointer<float>(THRESHOLD));
+     bool causal = *attrs->GetAttrPointer<bool>(CAUSAL);
+     int32_t stride = *attrs->GetAttrPointer<int32_t>(STRIDE);
+-    if (stride <= 0 || sparseSize % stride != 0 || ((sparseSize / stride) & (sparseSize / stride - 1)) != 0) {
++    if (stride <= 0 || sparseSize < MIN_SPARSE_SIZE || sparseSize % static_cast<uint32_t>(stride) != 0U) {
++        return ge::GRAPH_FAILED;
++    }
++    uint32_t reduceSize = sparseSize / static_cast<uint32_t>(stride);
++    // WholeReduceSum on half requires 32B-aligned repeat stride (>= 16 half elements),
++    // and fixed maskBuff (8 KiB) / firstReduceBuff (20 KiB) UB allocations require reduceSize >= 16.
++    if (reduceSize < MIN_REDUCE_SIZE || (reduceSize & (reduceSize - 1U)) != 0U) {
+         return ge::GRAPH_FAILED;
+     }
+     tiling.set_causal(causal);
+@@ -360,10 +368,12 @@ ge::graphStatus SparseBlockEstimateTilingFunc(gert::TilingContext *context) {
+         return ge::GRAPH_SUCCESS;
+     }
+ 
+-    while (tiling.get_seqLenK() < stride * db * SINGLE_CORE_NBASE) {
+-        SINGLE_CORE_NBASE /= 2; // 2：数据减半
++    int32_t singleCoreMBase = DEFAULT_SINGLE_CORE_MBASE;
++    int32_t singleCoreNBase = DEFAULT_SINGLE_CORE_NBASE;
++    while (tiling.get_seqLenK() < stride * db * singleCoreNBase) {
++        singleCoreNBase /= 2; // 2：数据减半
+     }
+-    SINGLE_CORE_NBASE = std::max(SINGLE_CORE_NBASE, 512); // 512: 下限阈值
++    singleCoreNBase = std::max(singleCoreNBase, 512); // 512: 下限阈值
+ 
+     auto tasks = tiling.get_headNumQ() * tiling.get_seqLenQ(); // 6038
+     if (coresAiv == 0) {
+@@ -371,9 +381,9 @@ ge::graphStatus SparseBlockEstimateTilingFunc(gert::TilingContext *context) {
+     }
+     tasks = (tasks + coresAiv - 1) / coresAiv; // 151
+     tasks = (tasks + sparseSize - 1) / sparseSize; // 2
+-    SINGLE_CORE_MBASE = std::min(SINGLE_CORE_MBASE, int(tasks * sparseSize / stride));
+-    tiling.set_sOuterFactor(SINGLE_CORE_MBASE);
+-    tiling.set_sInnerFactor(SINGLE_CORE_NBASE);
++    singleCoreMBase = std::min(singleCoreMBase, int(tasks * sparseSize / stride));
++    tiling.set_sOuterFactor(singleCoreMBase);
++    tiling.set_sInnerFactor(singleCoreNBase);
+ 
+     MatmulApiTiling cubeTiling(ascendcPlatform);
+     auto mmInputType =
+@@ -386,10 +396,10 @@ ge::graphStatus SparseBlockEstimateTilingFunc(gert::TilingContext *context) {
+     uint32_t seqLenKDivStride = (tiling.get_seqLenK() + stride - 1) / stride;
+     auto dim = tiling.get_dim();
+     cubeTiling.SetOrgShape(seqLenQDivStride, seqLenKDivStride, dim * stride);
+-    cubeTiling.SetShape(SINGLE_CORE_MBASE, SINGLE_CORE_NBASE, dim * stride);
++    cubeTiling.SetShape(singleCoreMBase, singleCoreNBase, dim * stride);
+     cubeTiling.SetBias(false);
+     cubeTiling.SetBufferSpace(-1, -1, -1);
+-    cubeTiling.SetFixSplit(std::min(SINGLE_CORE_MBASE, 128), std::min(SINGLE_CORE_NBASE, 128), 128); // 128: 上限阈值
++    cubeTiling.SetFixSplit(std::min(singleCoreMBase, 128), std::min(singleCoreNBase, 128), 128); // 128: 上限阈值
+ 
+     if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) { // Get matmul tiling.
+         return ge::GRAPH_FAILED;
+@@ -439,9 +449,9 @@ ge::graphStatus SparseBlockEstimateTilingFunc(gert::TilingContext *context) {
+     setTilingKey(context, causal, qDataType, layoutStr, false);
+ 
+     size_t userWorkspaceSize = coresAiv *
+-        (SINGLE_CORE_MBASE * sizeof(float) * (SINGLE_CORE_NBASE + 32) * (db * 2 /* first reduce + qk */) +
+-            SINGLE_CORE_MBASE * sizeof(half) * db * stride * tiling.get_dim() + // reorderq
+-            2ULL * SINGLE_CORE_NBASE * stride * tiling.get_dim() * sizeof(half)); // padded last K tile
++        (singleCoreMBase * sizeof(float) * (singleCoreNBase + 32) * (db * 2 /* first reduce + qk */) +
++            singleCoreMBase * sizeof(half) * db * stride * tiling.get_dim() + // reorderq
++            2ULL * singleCoreNBase * stride * tiling.get_dim() * sizeof(half)); // padded last K tile
+     size_t systemWorkspaceSize = static_cast<size_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
+     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
+     currentWorkspace[0] = userWorkspaceSize + systemWorkspaceSize;
+diff --git a/csrc/ops/sparse_block_estimate/op_kernel/sparse_block_estimate.h b/csrc/ops/sparse_block_estimate/op_kernel/sparse_block_estimate.h
+index b9532dd..f6bc2e2 100644
+--- a/csrc/ops/sparse_block_estimate/op_kernel/sparse_block_estimate.h
++++ b/csrc/ops/sparse_block_estimate/op_kernel/sparse_block_estimate.h
+@@ -534,10 +534,16 @@ template <typename PFAT> class SparseBlockEstimate {
+     __aicore__ inline void Bmm1VecInputCopyIn() {
+         SPFAEstParam *params = this->headParams;
+         auto n = params->mm1SingleCoreN < singleCoreNBase ? params->mm1SingleCoreN : singleCoreNBase;
+-        this->softmaxSouterStepLen = BUFFER_SIZE_BYTE_32K / sizeof(MM_OUT_T) / n / 8 *
++        uint32_t stepLen = BUFFER_SIZE_BYTE_32K / sizeof(MM_OUT_T) / n / 8 *
+             8; // 16 = blocksize/stride;  16 * 1024 * 4 * db；8最小单位
++        if (stepLen > this->singleCoreMBase) {
++            stepLen = this->singleCoreMBase;
++        }
++        this->softmaxSouterStepLen = stepLen;
++        uint32_t rowCount = (params->singleProcessSOuterSize + stride - 1) / stride;
++        uint32_t copyRows = rowCount < this->softmaxSouterStepLen ? rowCount : this->softmaxSouterStepLen;
+         DataCopy(this->mmResUb[0].template ReinterpretCast<MM_OUT_T>(), this->bmm1ResGmDb[params->gmPingpong],
+-            this->softmaxSouterStepLen * params->mm1SingleCoreN);
++            copyRows * params->mm1SingleCoreN);
+         SetFlag<HardEvent::MTE2_V>(this->bmm1ResCopyInEvent[0]);
+     }
+ 
+@@ -674,7 +680,8 @@ template <typename PFAT> class SparseBlockEstimate {
+         uint32_t colCount, uint32_t actColCount) {
+         SoftMaxShapeInfo softmaxShapeInfo{static_cast<uint32_t>(souterSize), static_cast<uint32_t>(colCount),
+             static_cast<uint32_t>(souterSize), static_cast<uint32_t>(actColCount)};
+-        SoftMaxTiling &softmaxFlashTilingData = this->softmaxSouterStepLen == this->softmaxFlashTilingData.srcM
++        SoftMaxTiling &softmaxFlashTilingData = (this->softmaxSouterStepLen == this->softmaxFlashTilingData.srcM &&
++                                                    colCount == this->softmaxFlashTilingData.srcK)
+             ? this->softmaxFlashTilingData
+             : this->softmaxFlashTilingDataNew;
+         SoftmaxFlashV2<MM_OUT_T, nonFirst, true, false>(mmResUb, softmaxSumUb, softmaxMaxUb, mmResUb, softmaxExpMaxUb,
+diff --git a/csrc/plugin/sparse_block_estimate.cpp b/csrc/plugin/sparse_block_estimate.cpp
+index 6ec8983..220824e 100644
+--- a/csrc/plugin/sparse_block_estimate.cpp
++++ b/csrc/plugin/sparse_block_estimate.cpp
+@@ -38,7 +38,13 @@ std::tuple<at::Tensor, at::Tensor> sparse_block_estimate_mindie_sd_impl_npu(cons
+     TORCH_CHECK(query.device() == key.device(), "query and key must be on the same device.");
+     TORCH_CHECK(query.scalar_type() == key.scalar_type(), "query and key must have the same dtype.");
+     TORCH_CHECK(stride > 0, "stride must be positive.");
+-    TORCH_CHECK(sparse_size > 0, "sparse_size must be positive.");
++    TORCH_CHECK(sparse_size >= 128 && sparse_size % stride == 0,
++        "sparse_size must be >= 128 and divisible by stride, got sparse_size=", sparse_size, ", stride=", stride);
++    const int64_t reduce_size = sparse_size / stride;
++    TORCH_CHECK(reduce_size >= 16 && (reduce_size & (reduce_size - 1)) == 0,
++        "sparse_size / stride must be a power of two >= 16 (required by 32B-aligned WholeReduceSum and UB buffers), "
++        "got sparse_size=",
++        sparse_size, ", stride=", stride, " (reduce_size=", reduce_size, ").");
+ 
+     auto actSeqLen = actual_seq_lengths.value_or(at::IntArrayRef{});
+     auto actSeqLenKv = actual_seq_lengths_kv.value_or(at::IntArrayRef{});
+diff --git a/tests/ops/sparse_block_estimate/test_sparse_block_estimate_stride_and_tiling.py b/tests/ops/sparse_block_estimate/test_sparse_block_estimate_stride_and_tiling.py
+new file mode 100644
+index 0000000..eb337e3
+--- /dev/null
++++ b/tests/ops/sparse_block_estimate/test_sparse_block_estimate_stride_and_tiling.py
+@@ -0,0 +1,122 @@
++#!/usr/bin/env python
++# coding=utf-8
++# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++# MindIE is licensed under Mulan PSL v2.
++# You can use this software according to the terms and conditions of the Mulan PSL v2.
++# You may obtain a copy of Mulan PSL v2 at:
++#          http://license.coscl.org.cn/MulanPSL2
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++# See the Mulan PSL v2 for more details.
++
++"""Regression tests for sparse_block_estimate stride, K-tail softmax, and tiling state."""
++
++import math
++import os
++
++import pytest
++import torch
++
++pytestmark = pytest.mark.skipif(
++    os.environ.get("MINDIE_TEST_MODE", "ALL") == "CPU",
++    reason="Skip NPU-dependent tests when MINDIE_TEST_MODE is CPU.",
++)
++
++torch_npu = pytest.importorskip("torch_npu")
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _load_operator():
++    from mindiesd.layers.register_ops import _load_mindie_ops_library
++    from tests.ops.device_support import init_test_device, require_support
++
++    init_test_device()
++    require_support("sparse_block_estimate")
++    _load_mindie_ops_library()
++
++
++def _run_estimate(
++    seq_len: int,
++    *,
++    num_heads: int = 4,
++    head_dim: int = 128,
++    dtype: torch.dtype = torch.bfloat16,
++    stride: int = 8,
++    sparse_size: int = 128,
++    sparsity: float = 0.85,
++    seed: int = 2026,
++):
++    device = torch.device(f"npu:{torch_npu.npu.current_device()}")
++    gen = torch.Generator(device="cpu").manual_seed(seed)
++    q = torch.randn((1, num_heads, seq_len, head_dim), generator=gen, dtype=dtype).to(device)
++    k = torch.randn((1, num_heads, seq_len, head_dim), generator=gen, dtype=dtype).to(device)
++    scale = (1.0 / math.sqrt(head_dim)) / max(stride, 1)
++    return torch.ops.mindiesd.sparse_block_estimate(
++        query=q,
++        key=k,
++        actual_seq_lengths=None,
++        actual_seq_lengths_kv=None,
++        input_layout="BNSD",
++        stride=stride,
++        sparse_size=sparse_size,
++        num_heads=num_heads,
++        num_key_value_heads=num_heads,
++        scale_value=scale,
++        threshold=1.0,
++        causal=False,
++        keep_sink=True,
++        keep_recent=True,
++        row_sparse=1.0 - sparsity,
++    )
++
++
++@pytest.mark.parametrize(
++    ("sparse_size", "stride"),
++    [
++        (128, 0),
++        (128, 16),
++        (128, 32),
++        (128, 64),
++        (128, 128),
++        (256, 32),
++        (384, 8),
++        (64, 4),
++        (64, 8),
++        (128, 12),
++    ],
++)
++def test_invalid_stride_and_sparse_size_rejected(sparse_size: int, stride: int):
++    """Fail closed when sparse_size < 128 or sparse_size / stride is not a power of 2 >= 16."""
++    with pytest.raises(RuntimeError):
++        _run_estimate(1024, stride=stride, sparse_size=sparse_size)
++
++
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
++def test_short_warmup_and_long_k_tail_invariants(dtype: torch.dtype):
++    """Verify short warmup keeps tiling stateless and S=16504 K-tail (n=32) stays valid."""
++    seq_len = 16504
++    sparse_size = 128
++    num_blocks = math.ceil(seq_len / sparse_size)
++
++    # Full long sequence: computeSize=2063 = 1024 + 1024 + 15 -> tail mm1SingleCoreN=32.
++    smask_before, sct_before = _run_estimate(seq_len, dtype=dtype, stride=8, sparse_size=sparse_size)
++
++    # Short warmup previously shrank mutable global SINGLE_CORE_MBASE / SINGLE_CORE_NBASE.
++    _run_estimate(512, dtype=dtype, stride=8, sparse_size=sparse_size)
++
++    # Re-run the exact same long sequence; masks and counts must remain bit-identical.
++    smask_after, sct_after = _run_estimate(seq_len, dtype=dtype, stride=8, sparse_size=sparse_size)
++    torch_npu.npu.synchronize()
++
++    for smask, sct in ((smask_before, sct_before), (smask_after, sct_after)):
++        valid = smask[:, :, :num_blocks, :num_blocks]
++        pad = smask[:, :, :num_blocks, num_blocks:]
++        assert int(((valid != 0) & (valid != 1)).sum().item()) == 0
++        assert int((pad != 0).sum().item()) == 0
++        assert int((sct <= 0).sum().item()) == 0
++        assert int((sct > num_blocks).sum().item()) == 0
++        assert torch.equal(valid.to(torch.int32).sum(dim=-1), sct)
++
++    assert torch.equal(smask_before, smask_after)
++    assert torch.equal(sct_before, sct_after)

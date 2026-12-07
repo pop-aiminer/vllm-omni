@@ -19,7 +19,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /opt/minimax_h3_opt
 
-# Copy all 21 verified optimization patches (pipeline/01..10 + kernels/01..11) and launcher.
+# Copy all 22 verified optimization patches (pipeline/01..11 + kernels/01..11) and launcher.
 COPY patches/ /opt/minimax_h3_opt/patches/
 COPY apply_all_patches.sh /opt/minimax_h3_opt/apply_all_patches.sh
 COPY start.sh /opt/minimax_h3_opt/start.sh
@@ -40,6 +40,7 @@ RUN chmod +x /opt/minimax_h3_opt/apply_all_patches.sh /opt/minimax_h3_opt/start.
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/layers/fused_qk_norm_rope.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/layers/indexed_modulation.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/layers/norm.py \
+      /vllm-workspace/vllm-omni/vllm_omni/diffusion/model_loader/diffusers_loader.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/models/minimax_h3/encoder.py \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/models/minimax_h3/image_vae.py \
@@ -59,5 +60,5 @@ RUN chmod +x /opt/minimax_h3_opt/apply_all_patches.sh /opt/minimax_h3_opt/start.
     ln -sf /opt/minimax_h3_opt/start.sh /usr/local/bin/start-minimax-h3-image
 
 WORKDIR /workspace
-EXPOSE 9098
+EXPOSE 18089
 CMD ["bash", "/opt/minimax_h3_opt/start.sh"]
