@@ -308,6 +308,21 @@ class UlyssesParallelAttention:
                 K/V gather; attaching them earlier would replicate the joint
                 K/V once per AllGather rank.
         """
+        if attn_metadata is not None and attn_metadata.extra.get("_npu_pre_exchanged_ulysses"):
+            # Q/K/V were already exchanged via async NPU QK-Norm/RoPE + forward A2A overlap.
+            return (
+                query,
+                key,
+                value,
+                attn_metadata,
+                _UlyssesCtx(
+                    name=self.name,
+                    ulysses_pg=self._ulysses_pg,
+                    scatter_idx=self._scatter_idx,
+                    gather_idx=self._gather_idx,
+                    use_sync=self._use_sync,
+                ),
+            )
         mode = get_ulysses_mode(default="strict")
         if self._ulysses_a2a_permute:
             from vllm_omni.diffusion.distributed.a2a_permute import validate_a2a_permute_config

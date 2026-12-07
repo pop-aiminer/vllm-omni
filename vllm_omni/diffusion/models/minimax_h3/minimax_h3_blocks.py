@@ -361,6 +361,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        pre_exchanged_ulysses: bool = False,
     ) -> torch.Tensor:
         """Run packed attention as a small eager island.
 
@@ -464,6 +465,8 @@ class MiniMaxH3Attention(nn.Module):
                 if kv_video_layout is not None:
                     extra["minimax_h3_reference_kv_video_layout"] = kv_video_layout
 
+        if pre_exchanged_ulysses:
+            extra["_npu_pre_exchanged_ulysses"] = True
         metadata = AttentionMetadata(
             attn_mask=attn_mask,
             packed_padding=(
@@ -479,6 +482,8 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
+        if pre_exchanged_ulysses:
+            return self.attention(q, k, v, metadata).squeeze(0)
         return self.attention(
             q.unsqueeze(0),
             k.unsqueeze(0),
@@ -515,6 +520,48 @@ class MiniMaxH3Attention(nn.Module):
             packed = qkv.unflatten(-1, (-1, self.head_dim))
             q_raw, k_raw, _ = packed.split(head_counts, dim=1)
         return q, k, v, q_raw, k_raw
+
+    def _npu_async_qkv_overlap_strategy(
+        self,
+        x: torch.Tensor,
+        rope_table: torch.Tensor | None,
+        reference_kv_state: Any,
+        reference_kv_compact: bool,
+    ) -> tuple[Any, int] | None:
+        import os
+
+        raw = os.getenv("VLLM_OMNI_NPU_A2A_ROPE_OVERLAP", "0").strip()
+        if raw not in ("1", "2"):
+            return None
+        if int(os.getenv("VLLM_OMNI_NPU_ULYSSES_OVERLAP_CHUNKS", "0") or "0") > 1:
+            return None
+        if (
+            x.device.type != "npu"
+            or x.dtype != torch.bfloat16
+            or rope_table is None
+            or self.head_dim != 128
+            or self.num_heads != self.num_kv_heads
+            or self.vdn is not None
+            or self.to_gate_compress is not None
+            or reference_kv_state is not None
+            or reference_kv_compact
+        ):
+            return None
+        strategy = self.attention._get_active_parallel_strategy()
+        if strategy.name != "ulysses":
+            return None
+        sp_group = getattr(strategy, "_sp_group", None)
+        if sp_group is None or sp_group.ring_world_size != 1 or sp_group.ulysses_world_size <= 1:
+            return None
+        if getattr(strategy, "_scatter_idx", None) != 2 or getattr(strategy, "_gather_idx", None) != 1:
+            return None
+        if self.num_heads % sp_group.ulysses_world_size != 0:
+            return None
+        from vllm_omni.diffusion.forward_context import get_ulysses_mode
+
+        if get_ulysses_mode(default="strict") != "strict":
+            return None
+        return strategy, int(raw)
 
     def forward(
         self,
@@ -554,6 +601,55 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
+
+        async_cfg = self._npu_async_qkv_overlap_strategy(x, rope_table, reference_kv_state, reference_kv_compact)
+        if async_cfg is not None:
+            from vllm_omni.diffusion.attention.parallel.ulysses_async_qkv_npu import (
+                run_ulysses_async_qkv_npu,
+            )
+
+            strategy, overlap_mode = async_cfg
+            qkv, _ = self.qkv_proj(x)
+            q_size = self.num_heads * self.head_dim
+            kv_size = self.num_kv_heads * self.head_dim
+            q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+            q = q.view(total, self.num_heads, self.head_dim)
+            k = k.view(total, self.num_kv_heads, self.head_dim)
+            v = v.view(total, self.num_kv_heads, self.head_dim)
+            assert rope_table is not None
+            q_ex, k_ex, v_ex = run_ulysses_async_qkv_npu(
+                strategy._ulysses_pg,
+                q,
+                k,
+                v,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                rope_table,
+                self.q_norm.variance_epsilon,
+                mode=overlap_mode,
+            )
+            out = self._run_packed_attention(
+                q_ex,
+                k_ex,
+                v_ex,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                packed_total=packed_total if packed_total is not None else total,
+                num_requests=num_requests,
+                video_layout=video_layout,
+                vsa_prefix_segments=vsa_prefix_segments,
+                gate_compress=None,
+                reference_kv_state=None,
+                reference_kv_layer_index=reference_kv_layer_index,
+                reference_kv_compact=False,
+                reference_isolation=reference_isolation,
+                vdn_window=vdn_window,
+                pre_exchanged_ulysses=True,
+            )
+            out = out.reshape(total, self.num_heads * self.head_dim)
+            out, _ = self.out_proj(out)
+            return out
+
         q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
 
         # The gate is projected from the same local rows as Q. Pure Ulysses
