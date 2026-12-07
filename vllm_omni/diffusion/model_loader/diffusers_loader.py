@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import concurrent.futures
 import contextlib
+import ctypes
 import dataclasses
 import fnmatch
+import gc
 import glob
 import json
 import os
@@ -204,6 +206,15 @@ def _fadvise_file(path: str, advice: int) -> None:
                 pass
 
 
+def _trim_host_memory() -> None:
+    """Release temporary Python/glibc CPU heap arenas back to the OS between load windows."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _prewarm_safetensors_file(path: str, keep_keys: list[str] | None) -> None:
     """Populate the Linux OS page cache sequentially for needed byte ranges only."""
     try:
@@ -223,6 +234,52 @@ def _prewarm_safetensors_file(path: str, keep_keys: list[str] | None) -> None:
                         _ = handle.get_tensor(name)
     except OSError:
         pass
+
+
+class _CrossProcessFileBarrier:
+    """Lightweight file-based barrier for independent DP worker processes sharing one host."""
+
+    def __init__(self, coord_dir: str, prefix: str, rank: int, size: int, timeout_s: float = 1800.0) -> None:
+        self.coord_dir = coord_dir
+        self.safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix.strip(".") or "root")
+        self.rank = rank
+        self.size = size
+        self.timeout_s = timeout_s
+        os.makedirs(self.coord_dir, exist_ok=True)
+
+    def _marker(self, tag: str, r: int) -> str:
+        return os.path.join(self.coord_dir, f"{self.safe_prefix}_{tag}_r{r}.ok")
+
+    def abort(self, reason: str = "") -> None:
+        try:
+            abort_path = os.path.join(self.coord_dir, "ABORT")
+            tmp_path = f"{abort_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(reason or f"rank {self.rank} aborted")
+            os.replace(tmp_path, abort_path)
+        except OSError:
+            pass
+
+    def wait(self, tag: str) -> None:
+        my_path = self._marker(tag, self.rank)
+        tmp_path = f"{my_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+        os.replace(tmp_path, my_path)
+
+        abort_path = os.path.join(self.coord_dir, "ABORT")
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            if os.path.exists(abort_path):
+                raise RuntimeError(f"Coordinated weight load aborted by peer worker ({abort_path})")
+            if all(os.path.exists(self._marker(tag, r)) for r in range(self.size)):
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Timed out after {self.timeout_s:.0f}s waiting at file barrier "
+                    f"{self.safe_prefix}/{tag} (rank {self.rank}/{self.size})"
+                )
+            time.sleep(0.05)
 
 
 def _plan_pruned_safetensors_shards(
@@ -515,20 +572,31 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         self,
         source: "ComponentSource",
         model: nn.Module | None,
-    ) -> tuple[Any, bool, int]:
+    ) -> tuple[Any, _CrossProcessFileBarrier | None, bool, int]:
         if self._coord_load_ctx is not None:
             cpu_group, is_local_leader, world_size, shared_sigs = self._coord_load_ctx
             sig = (str(source.model_or_path), source.subfolder, source.prefix)
             if sig in shared_sigs:
-                return cpu_group, is_local_leader, world_size
+                return cpu_group, None, is_local_leader, world_size
             if source.prefix == "text_encoder." and model is not None:
                 te_group = getattr(model, "text_encoder_group", None)
                 te_cpu = getattr(te_group, "cpu_group", None)
                 te_ws = int(getattr(te_group, "world_size", 1)) if te_group is not None else 1
                 if te_cpu is not None and te_ws > 1:
                     te_local_rank = int(getattr(te_group, "local_rank", 0))
-                    return te_cpu, te_local_rank == 0, te_ws
-        return None, True, 1
+                    return te_cpu, None, te_local_rank == 0, te_ws
+
+        coord_dir = os.getenv("VLLM_OMNI_WEIGHT_LOAD_COORD_DIR", "").strip()
+        coord_size_raw = os.getenv("VLLM_OMNI_WEIGHT_LOAD_COORD_SIZE", "1").strip()
+        coord_rank_raw = os.getenv("VLLM_OMNI_WEIGHT_LOAD_COORD_RANK", "0").strip()
+        if coord_dir and coord_size_raw.isdigit() and int(coord_size_raw) > 1 and coord_rank_raw.isdigit():
+            c_size = int(coord_size_raw)
+            c_rank = int(coord_rank_raw)
+            timeout_s = float(os.getenv("VLLM_OMNI_WEIGHT_LOAD_BARRIER_TIMEOUT", "1800") or "1800")
+            fb = _CrossProcessFileBarrier(coord_dir, source.prefix, c_rank, c_size, timeout_s=timeout_s)
+            return None, fb, c_rank == 0, c_size
+
+        return None, None, True, 1
 
     def _coordinated_safetensors_weights_iterator(
         self,
@@ -538,23 +606,27 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         num_threads: int,
         source_prefix: str,
         coord_group: Any,
+        file_barrier: _CrossProcessFileBarrier | None,
         is_local_leader: bool,
         group_size: int,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """Windowed rank-0 multi-brick page-cache loader with bounded RSS & DONTNEED reclaim."""
+        """Windowed leader multi-brick page-cache loader with bounded RSS & DONTNEED reclaim."""
         from safetensors import safe_open
         from tqdm.auto import tqdm
 
         threads = max(1, int(num_threads))
         window_env = os.getenv("VLLM_OMNI_WEIGHT_LOAD_WINDOW", "").strip()
-        window_size = int(window_env) if window_env.isdigit() and int(window_env) >= 1 else threads
+        default_window = min(2, threads) if file_barrier is not None else threads
+        window_size = int(window_env) if window_env.isdigit() and int(window_env) >= 1 else default_window
         fadv_dontneed = _weight_load_fadv_dontneed_enabled()
         partial_count = sum(1 for v in shard_keep_keys.values() if v is not None)
+        coord_mode = "gloo" if coord_group is not None else ("file" if file_barrier is not None else "local")
+        is_log_leader = is_local_leader if file_barrier is not None else _is_distributed_rank_zero()
 
-        if _is_distributed_rank_zero():
+        if is_log_leader:
             logger.info(
                 "Coordinated weight loader (%s): %d/%d shards active (%d skipped%s, %d partial; "
-                "window=%d, threads=%d, group_size=%d)",
+                "window=%d, threads=%d, group_size=%d, mode=%s)",
                 source_prefix or "<root>",
                 len(active_shards),
                 len(active_shards) + len(skipped_shards),
@@ -564,16 +636,17 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 window_size,
                 threads,
                 group_size,
+                coord_mode,
             )
 
-        use_pbar = bool(self.load_config.use_tqdm_on_load) and _is_distributed_rank_zero()
+        use_pbar = bool(self.load_config.use_tqdm_on_load) and is_log_leader
         pbar = tqdm(
             total=len(active_shards),
             desc=f"Coordinated loading shards ({source_prefix.rstrip('.') or 'root'})",
             disable=not use_pbar,
         )
         try:
-            for start in range(0, len(active_shards), window_size):
+            for w_idx, start in enumerate(range(0, len(active_shards), window_size)):
                 window = active_shards[start : start + window_size]
                 if is_local_leader:
                     workers = min(threads, len(window))
@@ -588,6 +661,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
                 if coord_group is not None:
                     torch.distributed.barrier(group=coord_group)
+                elif file_barrier is not None:
+                    file_barrier.wait(f"w{w_idx}_pre")
 
                 for st_file in window:
                     keep_keys = shard_keep_keys.get(st_file)
@@ -604,13 +679,25 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
                 if coord_group is not None:
                     torch.distributed.barrier(group=coord_group)
+                elif file_barrier is not None:
+                    file_barrier.wait(f"w{w_idx}_done")
 
                 if is_local_leader and fadv_dontneed:
                     dontneed = getattr(os, "POSIX_FADV_DONTNEED", 4)
                     for st_file in window:
                         _fadvise_file(st_file, dontneed)
+                _trim_host_memory()
+        except Exception as exc:
+            if file_barrier is not None:
+                file_barrier.abort(str(exc))
+            raise
         finally:
             pbar.close()
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                try:
+                    torch.npu.empty_cache()
+                except Exception:
+                    pass
 
     def _get_weights_iterator(
         self,
@@ -644,7 +731,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     source,
                     has_adapter=checkpoint_adapter is not None,
                 )
-                coord_group, is_local_leader, group_size = self._resolve_source_coord(source, model)
+                coord_group, file_barrier, is_local_leader, group_size = self._resolve_source_coord(source, model)
                 weights_iterator = self._coordinated_safetensors_weights_iterator(
                     active_shards=active_shards,
                     shard_keep_keys=shard_keep_keys,
@@ -652,6 +739,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     num_threads=num_threads,
                     source_prefix=source.prefix,
                     coord_group=coord_group,
+                    file_barrier=file_barrier,
                     is_local_leader=is_local_leader,
                     group_size=group_size,
                 )

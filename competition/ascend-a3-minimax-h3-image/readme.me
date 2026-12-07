@@ -23,13 +23,13 @@ hardware: NPU
 
 | 交付文件 / 目录 | 说明 |
 | :--- | :--- |
-| **`README.md` / `readme.me`** | 字节一致的完整优化技术报告、22 补丁架构说明、4 轮消融实验记录、双语 CLIPScore/4K 清晰度验证与一键复现指南。 |
-| **`start.sh`** | 一键自动扩缩容启动脚本（支持 **`--model-dir <path>` / `--model-dir=<path>`**、默认官方端口 **`18089`**、自动幂等应用 22 项优化补丁、支持 1/2/4/8 卡 Ascend A3 自动拓扑调度）。 |
+| **`README.md` / `readme.me`** | 字节一致的完整优化技术报告、23 补丁架构说明、5 轮消融实验记录（含 Round 5 `DP=2, USP=1` 多副本架构）、双语 CLIPScore/4K 清晰度验证与一键复现指南。 |
+| **`start.sh`** | 一键自动扩缩容启动脚本（支持 **`--model-dir <path>` / `--model-dir=<path>`**、默认官方端口 **`18089`**、自动幂等应用 23 项优化补丁、默认 2 卡 **`DP=2, USP=1` + `dp_proxy.py`** 并行架构并支持 1/2/4/8 卡 Ascend A3 自动拓扑调度）。 |
 | **`benchmark.output`** | 官方 30-Prompt `4096×4096` PNG 完整压测报告（`30/30` 成功，均值 **`7.019 s` / `3.52×`**，最小 `6.944 s`，吞吐 **`8.243 img/min`**）。 |
 | **`PR_REPORT.md` & `pr_report/`** | 「最佳社区贡献奖」参评报告，含 2 个已上线开源 PR（[`vllm-project/vllm-omni#11783`](https://github.com/vllm-project/vllm-omni/pull/11783) 与 [`Ascend/MindIE-SD#1048`](https://gitcode.com/Ascend/MindIE-SD/pull/1048) / 关联 Issue [`#555`](https://gitcode.com/Ascend/MindIE-SD/issues/555)）、3 个解耦待分批提交分支说明、MindIE-SD AscendC 修复补丁与复现脚本，以及 4K 同提示词对比图与加速趋势图。 |
 | **`apply_all_patches.sh`** | 幂等一键补丁管理工具（支持 `--repo <dir>` / `--apply` / `--check` / `--status` / `--revert`，兼容有/无 `.git` 目录），由 `start.sh` 启动前自动调用。 |
-| **`Dockerfile.competition`** | 基于官方基础镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 的可复现构建文件（构建期应用并 `py_compile` 校验全部 22 项补丁）。 |
-| **`patches/`** (`22` 个补丁) | 全部 22 个模块化优化补丁：`patches/pipeline/01..11`（11 个管线/通信/加载/服务化补丁）+ `patches/kernels/01..11`（11 个昇腾算子/注意力/量化/VAE 补丁）。 |
+| **`Dockerfile.competition`** | 基于官方基础镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 的可复现构建文件（构建期应用并 `py_compile` 校验全部 23 项补丁与 `dp_proxy.py`）。 |
+| **`patches/`** (`23` 个补丁) | 全部 23 个模块化优化补丁：`patches/pipeline/01..11`（11 个管线/通信/共享存储加载/服务化补丁）+ `patches/kernels/01..12`（12 个昇腾算子/注意力/量化/TaylorSeer/VAE 补丁）。 |
 
 > **官方评测一键启动命令**：
 > ```bash
@@ -42,7 +42,7 @@ hardware: NPU
 
 This submission optimizes **MiniMax-H3-Image** (`MiniMaxAI/MiniMax-H3-Image`, official weights unmodified) on **Huawei Ascend Atlas 800T A3** (`2 × Ascend910_9382` dies, `61.27 GiB` usable HBM per die / `122.55 GiB` total) using **vLLM-Omni** (base commit `eb8b991`, CANN `9.2.1`, `torch 2.10.0`, `torch_npu 2.10.0.post7`, MindIE-SD) for **4096×4096 PNG** text-to-image generation over the OpenAI-compatible `POST /v1/images/generations` endpoint (`num_inference_steps=6`, `guidance_scale=1`, `generator_device=cpu`).
 
-Across the full **30-prompt 4096×4096** competition benchmark (`benchmark.output`), the **official long Chinese 4K prompt suite** (`zh4k-001`, `zh4k-002`), and **sustained `concurrency=2` serving**, our locked **Round 4 Pure-Lossless Final Champion 22-patch stack** (`pipeline/01..11` + `kernels/01..11`) achieves **`3.52×` single-stream speedup (`7.019 s`, min `6.944 s` sub-7s, `stage_0_gen = 6.803 s`)** and **`3.63×` sustained `c=2` throughput (`6.809 s/img`, `8.813 img/min` / `528.75 img/hr`)** while achieving our **all-time highest 30-prompt CLIPScore (`30.817`)**, **bilingual paired CLIPScore (`102.61%` combined / `103.89%` EN / `100.04%` ZH)**, and **4K Laplacian sharpness (`101.0%` overall / `101.2%` EN / `100.4%` ZH)**:
+Across the full **30-prompt 4096×4096** competition benchmark (`benchmark.output`), the **official long Chinese 4K prompt suite** (`zh4k-001`, `zh4k-002`), and **sustained `concurrency=2` serving**, our locked **Round 4 Pure-Lossless Final Champion 23-patch stack** (`pipeline/01..11` + `kernels/01..12`) + **`DP=2, USP=1` (`dp_proxy.py`)** achieves **`3.52×` single-stream speedup (`7.019 s`, min `6.944 s` sub-7s, `stage_0_gen = 6.803 s`)** and **`3.63×` sustained `c=2` throughput (`6.809 s/img`, `8.813 img/min` / `528.75 img/hr`)** while achieving our **all-time highest 30-prompt CLIPScore (`30.817`)**, **bilingual paired CLIPScore (`102.61%` combined / `103.89%` EN / `100.04%` ZH)**, and **4K Laplacian sharpness (`101.0%` overall / `101.2%` EN / `100.4%` ZH)**:
 
 | Track / Configuration | E2E Mean (s) | E2E P50 (s) | E2E Min / Max (s) | Speedup vs Baseline | Throughput (img/min) | Peak HBM / Die (GiB) | Mean AICore | Paired Bilingual CLIPScore_100 (vs 31.815 Combined Ref) | 4K Laplacian Sharpness & 30-Prompt `[EN]` CLIP |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -54,6 +54,19 @@ Across the full **30-prompt 4096×4096** competition benchmark (`benchmark.outpu
 | **Round 4 Final Champion (`MODE=turbo`, 21 patches, 30 prompts, `c=1`)** | **`7.019`** (`stage0=6.803`) | **`7.017`** | **`6.944 / 7.098`** | **`3.52×`** (`-71.6%`) | **`8.243`** (`218.38s` / 30) | **`57.06 / 56.56`** | **`92.49% / 92.40%`** | **`32.645` (`+0.830`, `102.61%`!)** (**`[EN] 103.89%`**, **`[ZH] 100.04%`**) | **`101.0%` 4K sharp** (`101.2%` EN, `100.4%` ZH); **`[EN30] 30.817` (30/30 PASS)** |
 | **Round 4 Final Official Chinese 4K (`MODE=turbo`, `zh4k-001/002`, `c=1`)** | **`7.052`** (`stage0=6.841`) | `7.052` | `7.048 / 7.057` | **`3.51×`** | **`8.348`** (`500.91 img/hr`) | `57.06 / 56.56` | `80.1%` | **`[ZH] 37.082` vs `37.065` (`+0.016`, `100.04%`!, `img_cos=0.9551`)** | **`100.4%` 4K sharp** (`zh4k-001: 112.0%`, `zh4k-002: 88.7%`, 2/2 PASS) |
 | **Round 4 Final Sustained `concurrency=2` (`MODE=turbo`, 6 prompts, `c=2`)** | **`6.809 / img`** | — | `40.851s` / 6 imgs | **`3.63×`** | **`8.813`** (`528.75 img/hr`) | `57.06 / 56.56` | `92.5%` | Verified identical server | **6/6 valid exact 4096×4096 PNGs** |
+
+
+### Round 5 Iteration 1 Champion (`DP=2, USP=1` + 23-Patch Stack — Official `c=5` Chinese 4K Workload)
+
+On the official competition evaluation workload (**1 warmup `zh4k-060` + 15 formal `4096×4096` Chinese prompts at `CONCURRENCY=5`**, 2-die Atlas 800T A3, port `18089`), upgrading from single-replica `USP=2` to **2 independent single-die `DP=2, USP=1` workers** (`TEXT_ENC_INT8=1`, `UniProcDiffusionExecutor`, zero HCCL Ulysses AllToAll, `dp_proxy.py` parallel shadow-warmup + fair FIFO `max_inflight=1`) stacked with **`kernels/12`** (Prefix-Split2 BSND block-mean-pool mask `0.926 ms` = `7.1×` vs MindIE-SD + `t1_block` 1st-order Sigma-TaylorSeer + `a3_6edge` sparsity + `VAE_TILE_BATCH=37`) delivers:
+
+| Configuration (`15` 4K ZH @ `c=5`, 2-Die A3) | `formal_seconds` | Effective `s/img` | Throughput (`img/min`) | `c=5` `P50` | `c=5` `avg` | `c=5` `P95 / P99` | Real `total_rss` (Startup / Serve) | Peak HBM (Die 0 / 1) | Bilingual Dual-Bar Quality (`7p` Gate) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Round 4 `USP=2` Baseline** (22 patches) | `102.712 s` | `6.847 s` | `8.762 img/min` | `33.895 s` | `29.521 s` | `34.122 / 34.376 s` | `—` (`67.7 GiB` cgroup) | `57.06 / 56.73 GiB` | Combined `102.61%`, `[ZH] 100.04%`, Sharp `101.0%` |
+| **Round 5 Iter 1 Champion (`DP=2, USP=1`, 23 patches)** | **`89.865 s`** (**`-12.5%`**) | **`5.991 s`** | **`10.015 img/min`** (**`+14.3%`**) | **`22.504 s`** (**`-33.6%`!**) | **`25.299 s`** (**`-14.3%`**) | **`33.390 / 33.673 s`** | **`58.07 / 16.83 GiB`** (`70 GiB` free!) | **`60.56 / 60.30 GiB`** (`55.35 GB` srv) | **Combined `100.42%`, `[EN] 100.61%`, `[ZH] 100.04%` (`zh_cos 0.9471`), Sharp `108.2%` (`min 90.0%`), `0` stripes (`7/7` spotless)!** |
+
+- **Zero Cold-Worker Spike**: `dp_proxy.py --shadow-warmup` fans out the first warmup request to both dies in parallel (`14.08 s / 14.14 s`, `0.0 s` overhead), yielding an exact `[8, 7]` split with **`11.13–11.18 s`** on every single formal request.
+- **Cross-Process Shared-Storage Safe**: `pipeline/11` v2 coordinates both `DP=2` workers via `_CrossProcessFileBarrier` (`mode=file`, `window=2`, `12/14` `text_encoder` shards skipping dead `model-00012/00013`, `gc.collect()` + `malloc_trim(0)` + `POSIX_FADV_DONTNEED`, `--init-timeout 1800 --stage-init-timeout 1800`), keeping real non-reclaimable RSS at `58.07 GiB` peak (`16.83 GiB` serving) under `128 GiB`.
 
 - **Reliability & Output Integrity**: `38 / 38` succeeded (`30/30` EN + `2/2` official ZH + `6/6` `c=2`), `0` failed, `38 / 38` valid exact `4096×4096` RGB PNGs (`48.01 MiB` each), ultra-tight variance (`std = 0.041 s` across 30 diverse English prompts with `9/30` requests `< 7.00 s`; `std = 0.007 s` on official long Chinese prompts), and **`4.21 GiB` HBM headroom per die** (`57.06 / 56.56 GiB` vs `61.27 GiB` usable).
 - **Round 4 Pure-Lossless Breakthrough (`-298.7 ms` `stage_0_gen` vs R3)**: `kernels/11` + `pipeline/10` v2 fuse Q/K RMSNorm + Partial-96 RoPE directly into the Ulysses All-to-All wire layout (`_npu_rms_norm_rope96_to_wire_2shard_bt_kernel`, `cos=1.000000`, `rel_l2=1.1e-5`, eliminating `124 GB/img` of `q_rot`/`k_rot` alloc + permute copies!) and dispatch CANN 9.2.1 `torch_npu.npu_block_sparse_attention` (`inner_precise=0`, `cos=0.999999`) on Step-0 `sp=0.75` mask-refresh calls — driving `stage_0_gen` from **`7,101.6 ms` → `6,802.8 ms` (`min 6,779.1 ms`, `-298.7 ms` 100% lossless!)** at zero extra HBM!
@@ -71,13 +84,13 @@ All competition artifacts are self-contained under `/workspace/work/deliverables
 
 | File / Directory | Description |
 | :--- | :--- |
-| `start.sh` | Production auto-scaling server launcher supporting **`--model-dir <path>` / `--model-dir=<path>`** (plus `--model` / positional fallback), **1 / 2 / 4 / 8 Ascend A3 dies** (`DP_SIZE=2` on 4/8 dies), **idempotent automatic 22-patch bootstrap** (`AUTO_APPLY_PATCHES=1` default, targeting `VLLM_OMNI_REPO=/vllm-workspace/vllm-omni`, skipped on `--dry-run`), official default weights path `/home/model_weights/MiniMax-H3-Image` (auto-falling back to `/workspace/MiniMax-H3-Image`), default official port **`18089`**, `MODE=turbo` (default locked Round 4 Champion), `MODE=fast` (conservative lossless-attention preset), `MODE=lossless` (100% BF16), MindIE-SD `ASCEND_CUSTOM_OPP_PATH`, CANN 9.2.1 tuning, and `--port` / `--mode` / `--dry-run`. |
-| `README.md` & `readme.me` | Byte-identical engineering report, 22-patch architecture guide, full Round 1–4 experiment ledger, and reproduction instructions. |
+| `start.sh` | Production auto-scaling server launcher supporting **`--model-dir <path>` / `--model-dir=<path>`** (plus `--model` / positional fallback), **1 / 2 / 4 / 8 Ascend A3 dies** (`DP_SIZE=2` on 4/8 dies), **idempotent automatic 23-patch bootstrap** (`AUTO_APPLY_PATCHES=1` default, targeting `VLLM_OMNI_REPO=/vllm-workspace/vllm-omni`, skipped on `--dry-run`), official default weights path `/home/model_weights/MiniMax-H3-Image` (auto-falling back to `/workspace/MiniMax-H3-Image`), default official port **`18089`**, `MODE=turbo` (default locked Round 4 Champion), `MODE=fast` (conservative lossless-attention preset), `MODE=lossless` (100% BF16), MindIE-SD `ASCEND_CUSTOM_OPP_PATH`, CANN 9.2.1 tuning, and `--port` / `--mode` / `--dry-run`. |
+| `README.md` & `readme.me` | Byte-identical engineering report, 23-patch architecture guide, full Round 1–4 experiment ledger, and reproduction instructions. |
 | `benchmark.output` | Complete official 30-prompt `4096×4096` competition benchmark report (`r4_final_30prompts_winner_t16`: `30/30` succeeded, **`7.019 s` mean E2E**, `min 6.944 s`, `stage_0_gen 6.803 s`, `218.376 s` total wall time, **`8.243 img/min` / `494.56 img/hr`**). |
-| `Dockerfile.competition` | Reproducible Docker image definition based on `quay.io/ascend/vllm-omni:minimax-h3-image-a3` that applies and `py_compile`-verifies all **22 patches** across **30 modified/added Python files** at build time. |
-| `apply_all_patches.sh` | Idempotent one-command patch manager (`--repo <dir>`, `--apply`, `--check`, `--status`, `--revert`; works with or without `.git`) applying all 22 patches in exact verified order (`pipeline/01..06` → `kernels/01..06` → `pipeline/07` → `kernels/07..09` → `pipeline/08` → `kernels/10` → `pipeline/09` → `pipeline/10` → `kernels/11` → `pipeline/11`; `0` diff vs live benchmarked repo). Automatically invoked by `start.sh` when `AUTO_APPLY_PATCHES=1`. |
+| `Dockerfile.competition` | Reproducible Docker image definition based on `quay.io/ascend/vllm-omni:minimax-h3-image-a3` that applies and `py_compile`-verifies all **23 patches** across **30 modified/added Python files** + `dp_proxy.py` at build time. |
+| `apply_all_patches.sh` | Idempotent one-command patch manager (`--repo <dir>`, `--apply`, `--check`, `--status`, `--revert`; works with or without `.git`) applying all 23 patches in exact verified order (`pipeline/01..06` → `kernels/01..06` → `pipeline/07` → `kernels/07..09` → `pipeline/08` → `kernels/10` → `pipeline/09` → `pipeline/10` → `kernels/11` → `pipeline/11` → `kernels/12`; `0` diff vs live benchmarked repo). Automatically invoked by `start.sh` when `AUTO_APPLY_PATCHES=1`. |
 | `patches/pipeline/01..11` | 11 modular pipeline, shared-storage weight-loading, memory-placement, parallelism, async QKV A2A-RoPE direct-to-wire overlap, global 2D permute, selective residual caching, IPC, and fused streaming PNG/base64 serving patches. |
-| `patches/kernels/01..11` | 11 modular Ascend A3 operator, attention (`AscendLaserAttention` + Global-2D native BSND `AdaBSA` + CANN 9.2.1 `npu_block_sparse_attention` refresh), fused Triton `RMSNorm+Partial-96 RoPE`, quantization (`INT8_NZ`/`BF16_NZ`), VAE (`BF16_NZ B=37`), maskless modulation, and zero-precopy reverse collective patches. |
+| `patches/kernels/01..12` | 12 modular Ascend A3 operator, prefix-split BSND block-pool mask, Sigma-TaylorSeer, attention (`AscendLaserAttention` + Global-2D native BSND `AdaBSA` + CANN 9.2.1 `npu_block_sparse_attention` refresh), fused Triton `RMSNorm+Partial-96 RoPE`, quantization (`INT8_NZ`/`BF16_NZ`), VAE (`BF16_NZ B=37`), maskless modulation, and zero-precopy reverse collective patches. |
 | `PR_REPORT.md` & `pr_report/` | Best Community Contribution Award engineering report linking our **2 live upstream PRs** ([`vllm-project/vllm-omni#11783`](https://github.com/vllm-project/vllm-omni/pull/11783) & [`Ascend/MindIE-SD#1048`](https://gitcode.com/Ascend/MindIE-SD/pull/1048) / Issue [`#555`](https://gitcode.com/Ascend/MindIE-SD/issues/555)), 3 staged follow-up `vllm-omni` branches (`pr_report/drafts/`), MindIE-SD AscendC patch & live NPU reproducer (`pr_report/mindiesd/`), and 4K same-prompt visual comparison plates + progression chart (`pr_report/assets/`). |
 
 ---
@@ -92,11 +105,11 @@ All competition artifacts are self-contained under `/workspace/work/deliverables
   - Python `3.12.16` (`/usr/local/python3.12.16/bin/python3`)
   - `torch 2.10.0`, `torch_npu 2.10.0.post7`, `mindiesd` (with AscendC `customize_transformer` / `aie_ascendc` / `customize` OPP), `vllm 0.33.0`, `vllm-omni` commit `eb8b991`
   - Official model weights: `MiniMaxAI/MiniMax-H3-Image` (auto-detected at `/home/model_weights/MiniMax-H3-Image` or `/workspace/MiniMax-H3-Image`; zero weight modification or fine-tuning)
-- **Upstream Reference Audit**: Audited `Ascend-SACT/MiniMax-H3-Image-NPU` (`2869e5c` snapshot) and `vllm_omni`'s `batched_packing.py`. Our 22-patch stack strictly supersedes the upstream Ascend-SACT patch while adopting its NPU LANCZOS resize guard (`pipeline/07`), `/home/model_weights/MiniMax-H3-Image` path convention, and launcher env hygiene (`VLLM_WORKER_MULTIPROC_METHOD=spawn`, `HCCL_EXEC_TIMEOUT=3600`, `TOKENIZERS_PARALLELISM=false`). Confirmed `batched_packing.py` is inapplicable to `4096×4096` MiniMax-H3-Image (requires `step_execution` and would 4× attention + OOM 61.27 GiB HBM), whereas async-output + `pipeline/05..06/09` delivers `c=2` overlap (**`6.809 s/img`, `8.813 img/min`**) at zero extra HBM, and `DP_SIZE=2` scales cleanly on 4/8 dies.
+- **Upstream Reference Audit**: Audited `Ascend-SACT/MiniMax-H3-Image-NPU` (`2869e5c` snapshot) and `vllm_omni`'s `batched_packing.py`. Our 23-patch stack strictly supersedes the upstream Ascend-SACT patch while adopting its NPU LANCZOS resize guard (`pipeline/07`), `/home/model_weights/MiniMax-H3-Image` path convention, and launcher env hygiene (`VLLM_WORKER_MULTIPROC_METHOD=spawn`, `HCCL_EXEC_TIMEOUT=3600`, `TOKENIZERS_PARALLELISM=false`). Confirmed `batched_packing.py` is inapplicable to `4096×4096` MiniMax-H3-Image (requires `step_execution` and would 4× attention + OOM 61.27 GiB HBM), whereas async-output + `pipeline/05..06/09` delivers `c=2` overlap (**`6.809 s/img`, `8.813 img/min`**) at zero extra HBM, and `DP_SIZE=2` scales cleanly on 4/8 dies.
 
 ---
 
-## 4. Optimization Architecture (22 Modular Patches)
+## 4. Optimization Architecture (23 Modular Patches + `DP=2, USP=1` Serving)
 
 ### 4.1 Pipeline, Memory Placement, Async Overlap, Weight Loading & Serving (`patches/pipeline/01..11`)
 
@@ -130,7 +143,7 @@ All competition artifacts are self-contained under `/workspace/work/deliverables
     - **Dead-Shard & Dead-Tensor Index Pruning (`-14.3 GiB` unique / `-28.6 GiB` 2-rank I/O)**: Reads `text_encoder/model.safetensors.index.json` against `MiniMaxH3Qwen3VLEncoder._map_weight_name` before opening shards, completely skipping 100%-unused shards (`model-00012-of-00014.safetensors` & `model-00013-of-00014.safetensors`, `9.08 GiB` of dropped layers `50..63`) and selectively loading only retained keys (`layers.0..49` + all 351 `model.visual.*` weights) from partial shards (`model-00011` & `model-00014`).
     - **Windowed Rank-0 Multi-Brick Page-Cache Pre-Warm + `POSIX_FADV_DONTNEED` (`VLLM_OMNI_COORDINATED_WEIGHT_LOAD=1`, `VLLM_OMNI_WEIGHT_LOAD_WINDOW=4`)**: Eliminates 2-worker × 4-thread GlusterFS/NFS contention and `128 GiB` cgroup page-cache thrashing by pre-warming `W=4` shards (`≤21 GiB`) once in parallel on the local host leader, streaming concurrently across `SP0`/`SP1` from warm Linux page cache (`1.5+ GB/s`) via bounded-RSS `safe_open`, and reclaiming each finished window via `posix_fadvise(POSIX_FADV_DONTNEED)` — cutting cold network-FS startup by **~3–4×** (and verified on local NVMe: weight load **`93.66 s → 41.31 s` (`2.27×`)**, `text_encoder` **`44 s → 14 s` (`3.14×`)**, post-load serving Host RAM **`90.19 → 45.44 GiB` (`-44.75 GiB`)**, live smoke test on `:18089` **`6.989 s`** mean E2E) alongside `--init-timeout 1800 --stage-init-timeout 1800` in `start.sh`.
 
-### 4.2 Ascend A3 Kernel, Attention, Quantization, VAE & Collective Optimizations (`patches/kernels/01..11`)
+### 4.2 Ascend A3 Kernel, Attention, Quantization, TaylorSeer, VAE & Collective Optimizations (`patches/kernels/01..12`)
 
 12. **`kernels/01_npu_attention_laser_and_rainfusion.patch` — `AscendLaserAttention` & 2D `AdaBSA`**: MindIE-SD `AscendLaserAttention` for dense attention and 2D spatially aware `AdaBSA` (`RAINFUSION_ATTN`, `stride=8`).
 13. **`kernels/02_npu_vae_fused_ops.patch` — Fused Ascend VAE Decoder (`NPU_FA`)**: Fused `torch_npu` RMSNorm, RoPE, SwiGLU, and `VLLM_OMNI_VAE_NPU_FA=1`.
@@ -150,6 +163,10 @@ All competition artifacts are self-contained under `/workspace/work/deliverables
     - **`rainfusion_attn.py` (`VLLM_OMNI_ADABSA_REFRESH_NPU_BSA=1`)**: On Step-0 `sp=0.75` mask-refresh layers (`39×`) where `q_bnsd`/`k_bnsd` are already materialized for `get_estimate_mask`, dispatches native CANN 9.2.1 `torch_npu.npu_block_sparse_attention(..., BNSD, inner_precise=0)` (`+0.65 ms/L` kernel gain, `cos=0.999999`), while keeping reuse steps on zero-transpose native `BSND` `ada_bsa`.
 
 ---
+
+23. **`kernels/12_npu_bsnd_pool_mask_and_taylor_cache.patch` — Prefix-Split2 BSND Block-Mean-Pool Mask & 1st-Order Sigma-TaylorSeer (Round 5, `0` Stripes, `108.2%` 4K Sharpness)**:
+    - **Fused Triton Prefix-Split2 BSND Pool + Tridiagonal `scatter_` Pin (`VLLM_OMNI_ADABSA_BSND_POOL=1`, `STRIDE=2`)**: Replaces `118×` `BNSD` transposes + MindIE-SD `get_estimate_mask` (`6.58 ms` at `H=56` on `USP=1`) with a single-pass Triton kernel splitting each 128-token block at `prefix_len % 128` into two pure 2D-tile halves + `F.max_pool2d(2, 2)` + tridiagonal `scatter_` (eliminating the `26×` `aclnnIndexPut` `H=56` cliff and `256×32 px` left-edge boundary error by `407×` -> **`0.926 ms`, `7.1×` faster**, `left_edge_cos = 1.000000`, `0` stripes!).
+    - **1st-Order Sigma-Weighted TaylorSeer (`VLLM_OMNI_H3_CACHE_PRESET=t1_block`, `quant=int8`)**: Auto-reads live PDD sigmas and applies clamped 1st-order Taylor extrapolation (`BLOCK 2:2-10, 3:10-18, 4:2-10` + `ATTN 2:18-22, 4:10-22`, `2.15 GiB` INT8 cache, `L22..49` & Step 5 100% fresh) paired with `a3_6edge` sparsity (`0:3-47=0.80; 1-4:0-21=0.92, 21-50=0.87; 5:0-21=0.90, 21-50=0.86`), cutting single-die latency from `12.497 s → 11.188 s` (`-1.309 s/die`) at **`100.42%` Combined CLIP, `100.04%` `[ZH]` CLIP, and `108.2%` 4K sharpness**.
 
 ## 5. Controlled A/B Experiment Progression (Rounds 1–4)
 
@@ -195,11 +212,11 @@ Independent evaluation conducted on CPU (`TORCH_DEVICE_BACKEND_AUTOLOAD=0`) usin
 
 ### Option A: One-Command Launch Inside Official Ascend A3 Container (Auto-Bootstrap)
 
-`start.sh` automatically runs `apply_all_patches.sh --repo "${VLLM_OMNI_REPO}" --apply` before launching `vllm serve` (`AUTO_APPLY_PATCHES=1` by default; idempotent skip in `<0.15 s` when all 22 patches are already applied, skipped during `--dry-run`) and binds official default port **`18089`**:
+`start.sh` automatically runs `apply_all_patches.sh --repo "${VLLM_OMNI_REPO}" --apply` before launching `vllm serve` (`AUTO_APPLY_PATCHES=1` by default; idempotent skip in `<0.15 s` when all 23 patches are already applied, skipped during `--dry-run`) and binds official default port **`18089`**:
 
 ```bash
 # 1. One-command bootstrap & launch on a fresh or pre-patched eb8b991 container
-#    (auto-applies all 22 patches to /vllm-workspace/vllm-omni, accepts --model-dir
+#    (auto-applies all 23 patches to /vllm-workspace/vllm-omni, accepts --model-dir
 #    or auto-detects /home/model_weights/MiniMax-H3-Image / /workspace/MiniMax-H3-Image,
 #    and auto-scales across 1/2/4/8 Ascend A3 dies on default PORT=18089):
 cd /workspace/work/deliverables

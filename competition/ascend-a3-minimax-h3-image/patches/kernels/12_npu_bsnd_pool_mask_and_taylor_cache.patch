@@ -1,0 +1,1149 @@
+diff --git a/vllm_omni/diffusion/attention/backends/rainfusion_attn.py b/vllm_omni/diffusion/attention/backends/rainfusion_attn.py
+--- a/vllm_omni/diffusion/attention/backends/rainfusion_attn.py
++++ b/vllm_omni/diffusion/attention/backends/rainfusion_attn.py
+@@ -50,6 +50,464 @@
+     tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, int]
+ ] = OrderedDict()
+ _RF_PERM_CACHE_MAX = 16
++
++_ADABSA_DIAG_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
++_BSND_POOL_TRITON_KERNEL: Any = None
++_BSND_SPLIT2_TRITON_KERNEL: Any = None
++_BSND_POOL_TRITON_UNSUPPORTED: bool = False
++
++
++def _get_cached_diag_indices(
++    num_blocks: int, device: torch.device
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Return cached (diag, prev_clamped, next_clamped) [1, 1, N, 1] int64 tensors for scatter_."""
++    key = (num_blocks, str(device))
++    cached = _ADABSA_DIAG_CACHE.get(key)
++    if cached is None:
++        base = torch.arange(num_blocks, device=device, dtype=torch.long)
++        diag = base.view(1, 1, num_blocks, 1)
++        prev_idx = (base - 1).clamp(min=0).view(1, 1, num_blocks, 1)
++        next_idx = (base + 1).clamp(max=max(0, num_blocks - 1)).view(1, 1, num_blocks, 1)
++        cached = (diag, prev_idx, next_idx)
++        if len(_ADABSA_DIAG_CACHE) >= 32:
++            _ADABSA_DIAG_CACHE.clear()
++        _ADABSA_DIAG_CACHE[key] = cached
++    return cached
++
++
++def _get_bsnd_qk_pool_triton_kernel() -> Any:
++    global _BSND_POOL_TRITON_KERNEL, _BSND_POOL_TRITON_UNSUPPORTED
++    if _BSND_POOL_TRITON_KERNEL is not None or _BSND_POOL_TRITON_UNSUPPORTED:
++        return _BSND_POOL_TRITON_KERNEL
++    try:
++        from vllm.triton_utils import tl, triton
++
++        @triton.jit
++        def _npu_bsnd_qk_block_mean_pool_kernel(
++            q_ptr,
++            k_ptr,
++            q_out_ptr,
++            k_out_ptr,
++            seq_len,
++            stride_b,
++            stride_s,
++            stride_out_b,
++            stride_out_h,
++            head_groups,
++            BLOCK_SIZE: tl.constexpr,
++            POOL_STRIDE: tl.constexpr,
++            GH: tl.constexpr,
++            HEAD_DIM: tl.constexpr,
++            BT: tl.constexpr,
++        ):
++            blk_idx = tl.program_id(0)
++            bg = tl.program_id(1)
++            b = bg // head_groups
++            h0 = (bg % head_groups) * GH
++            blk_start = blk_idx * BLOCK_SIZE
++            blk_end = tl.minimum(blk_start + BLOCK_SIZE, seq_len)
++            count = (blk_end - blk_start + POOL_STRIDE - 1) // POOL_STRIDE
++
++            col = tl.arange(0, GH * HEAD_DIM)
++            t_step = tl.arange(0, BT)
++            acc_q = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
++            acc_k = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
++
++            n_steps: tl.constexpr = BLOCK_SIZE // POOL_STRIDE
++            base_ptr_off = b * stride_b + h0 * HEAD_DIM + col[None, :]
++            for step_base in tl.static_range(0, n_steps, BT):
++                t_offs = blk_start + (step_base + t_step) * POOL_STRIDE
++                t_mask = t_offs < blk_end
++                ptrs_off = base_ptr_off + t_offs[:, None] * stride_s
++                qv = tl.load(q_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
++                kv = tl.load(k_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
++                acc_q += tl.sum(qv, axis=0)
++                acc_k += tl.sum(kv, axis=0)
++
++            inv_count = 1.0 / tl.maximum(count, 1).to(tl.float32)
++            q_mean = tl.reshape(acc_q * inv_count, (GH, HEAD_DIM))
++            k_mean = tl.reshape(acc_k * inv_count, (GH, HEAD_DIM))
++
++            gh_offs = tl.arange(0, GH)
++            d_offs = tl.arange(0, HEAD_DIM)
++            out_off = (
++                b * stride_out_b
++                + (h0 + gh_offs[:, None]) * stride_out_h
++                + blk_idx * HEAD_DIM
++                + d_offs[None, :]
++            )
++            tl.store(q_out_ptr + out_off, q_mean.to(q_out_ptr.dtype.element_ty))
++            tl.store(k_out_ptr + out_off, k_mean.to(k_out_ptr.dtype.element_ty))
++
++        _BSND_POOL_TRITON_KERNEL = _npu_bsnd_qk_block_mean_pool_kernel
++    except Exception:
++        _BSND_POOL_TRITON_UNSUPPORTED = True
++        return None
++    return _BSND_POOL_TRITON_KERNEL
++
++
++def _get_bsnd_qk_split2_triton_kernel() -> Any:
++    global _BSND_SPLIT2_TRITON_KERNEL, _BSND_POOL_TRITON_UNSUPPORTED
++    if _BSND_SPLIT2_TRITON_KERNEL is not None or _BSND_POOL_TRITON_UNSUPPORTED:
++        return _BSND_SPLIT2_TRITON_KERNEL
++    try:
++        from vllm.triton_utils import tl, triton
++
++        @triton.jit
++        def _npu_bsnd_qk_split2_pool_kernel(
++            q_ptr,
++            k_ptr,
++            q_out_ptr,
++            k_out_ptr,
++            seq_len,
++            split_offset,
++            stride_b,
++            stride_s,
++            stride_out_b,
++            stride_out_h,
++            head_groups,
++            BLOCK_SIZE: tl.constexpr,
++            POOL_STRIDE: tl.constexpr,
++            GH: tl.constexpr,
++            HEAD_DIM: tl.constexpr,
++            BT: tl.constexpr,
++        ):
++            blk_idx = tl.program_id(0)
++            bg = tl.program_id(1)
++            b = bg // head_groups
++            h0 = (bg % head_groups) * GH
++            blk_start = blk_idx * BLOCK_SIZE
++            blk_end = tl.minimum(blk_start + BLOCK_SIZE, seq_len)
++            split_pos = tl.minimum(blk_start + split_offset, blk_end)
++
++            col = tl.arange(0, GH * HEAD_DIM)
++            t_step = tl.arange(0, BT)
++            acc_qa = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
++            acc_ka = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
++            acc_qb = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
++            acc_kb = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
++
++            first_b_step = (split_pos - blk_start + POOL_STRIDE - 1) // POOL_STRIDE
++            total_steps = (blk_end - blk_start + POOL_STRIDE - 1) // POOL_STRIDE
++            cnt_a = first_b_step
++            cnt_b = tl.maximum(total_steps - first_b_step, 0)
++
++            n_steps: tl.constexpr = BLOCK_SIZE // POOL_STRIDE
++            base_ptr_off = b * stride_b + h0 * HEAD_DIM + col[None, :]
++            for step_base in tl.static_range(0, n_steps, BT):
++                t_offs = blk_start + (step_base + t_step) * POOL_STRIDE
++                t_mask = t_offs < blk_end
++                ma = ((t_offs < split_pos) & t_mask)[:, None].to(tl.float32)
++                mb = ((t_offs >= split_pos) & t_mask)[:, None].to(tl.float32)
++                ptrs_off = base_ptr_off + t_offs[:, None] * stride_s
++                qv = tl.load(q_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
++                kv = tl.load(k_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
++                acc_qa += tl.sum(qv * ma, axis=0)
++                acc_ka += tl.sum(kv * ma, axis=0)
++                acc_qb += tl.sum(qv * mb, axis=0)
++                acc_kb += tl.sum(kv * mb, axis=0)
++
++            inv_a = 1.0 / tl.maximum(cnt_a, 1).to(tl.float32)
++            qa_mean = acc_qa * inv_a
++            ka_mean = acc_ka * inv_a
++            has_b = cnt_b > 0
++            inv_b = 1.0 / tl.maximum(cnt_b, 1).to(tl.float32)
++            qb_mean = tl.where(has_b, acc_qb * inv_b, qa_mean)
++            kb_mean = tl.where(has_b, acc_kb * inv_b, ka_mean)
++
++            gh_offs = tl.arange(0, GH)
++            d_offs = tl.arange(0, HEAD_DIM)
++            out_a = (
++                b * stride_out_b
++                + (h0 + gh_offs[:, None]) * stride_out_h
++                + (2 * blk_idx) * HEAD_DIM
++                + d_offs[None, :]
++            )
++            out_b = out_a + HEAD_DIM
++            tl.store(q_out_ptr + out_a, tl.reshape(qa_mean, (GH, HEAD_DIM)).to(q_out_ptr.dtype.element_ty))
++            tl.store(k_out_ptr + out_a, tl.reshape(ka_mean, (GH, HEAD_DIM)).to(k_out_ptr.dtype.element_ty))
++            tl.store(q_out_ptr + out_b, tl.reshape(qb_mean, (GH, HEAD_DIM)).to(q_out_ptr.dtype.element_ty))
++            tl.store(k_out_ptr + out_b, tl.reshape(kb_mean, (GH, HEAD_DIM)).to(k_out_ptr.dtype.element_ty))
++
++        _BSND_SPLIT2_TRITON_KERNEL = _npu_bsnd_qk_split2_pool_kernel
++    except Exception:
++        _BSND_POOL_TRITON_UNSUPPORTED = True
++        return None
++    return _BSND_SPLIT2_TRITON_KERNEL
++
++
++def _bsnd_block_split2_mean_pool_torch(
++    x: torch.Tensor, block_size: int, split_offset: int, pool_stride: int = 1
++) -> torch.Tensor:
++    """Pool [B, S, H, D] into [B, H, 2*num_blocks, D] split at exact prefix_len % block_size."""
++    bsz, seq_len, num_heads, head_dim = x.shape
++    full_blocks = seq_len // block_size
++    rem = seq_len - full_blocks * block_size
++    parts: list[torch.Tensor] = []
++    if full_blocks > 0:
++        main = x[:, : full_blocks * block_size].reshape(bsz * full_blocks, block_size, num_heads * head_dim)
++        if pool_stride > 1 and block_size % pool_stride == 0:
++            main = main[:, ::pool_stride, :]
++        cut = (split_offset + pool_stride - 1) // pool_stride
++        part_a = main[:, :cut, :].mean(dim=1)
++        part_b = main[:, cut:, :].mean(dim=1) if cut < main.shape[1] else part_a
++        stacked = torch.stack((part_a, part_b), dim=1).view(bsz, 2 * full_blocks, num_heads, head_dim)
++        parts.append(stacked)
++    if rem > 0:
++        tail = x[:, full_blocks * block_size :]
++        if pool_stride > 1:
++            tail = tail[:, ::pool_stride, :, :]
++        eff_split = min(split_offset, rem)
++        cut = (eff_split + pool_stride - 1) // pool_stride
++        t_a = tail[:, :cut].mean(dim=1, keepdim=True)
++        t_b = tail[:, cut:].mean(dim=1, keepdim=True) if cut < tail.shape[1] else t_a
++        parts.append(torch.cat((t_a, t_b), dim=1))
++    pooled_bsnd = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
++    return pooled_bsnd.transpose(1, 2).contiguous()
++
++
++def _bsnd_block_mean_pool_torch(
++    x: torch.Tensor, block_size: int, pool_stride: int = 1
++) -> torch.Tensor:
++    """Pool [B, S, H, D] BSND tensor into [B, H, num_blocks, D] BNSD block means without full-S transpose."""
++    bsz, seq_len, num_heads, head_dim = x.shape
++    full_blocks = seq_len // block_size
++    rem = seq_len - full_blocks * block_size
++    parts: list[torch.Tensor] = []
++    if full_blocks > 0:
++        main = x[:, : full_blocks * block_size].reshape(bsz * full_blocks, block_size, num_heads * head_dim)
++        if pool_stride > 1 and block_size % pool_stride == 0:
++            main = main[:, ::pool_stride, :]
++        parts.append(main.mean(dim=1).view(bsz, full_blocks, num_heads, head_dim))
++    if rem > 0:
++        tail = x[:, full_blocks * block_size :]
++        if pool_stride > 1:
++            tail = tail[:, ::pool_stride, :, :]
++        parts.append(tail.mean(dim=1, keepdim=True))
++    pooled_bsnd = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
++    # [B, N_blk, H, D] is 128x smaller than [B, S, H, D] -> transpose is negligible.
++    return pooled_bsnd.transpose(1, 2).contiguous()
++
++
++def _bsnd_qk_block_mean_pool(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    block_size: int,
++    pool_stride: int = 1,
++    *,
++    split_offset: int = 0,
++    use_triton: bool = True,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Pool contiguous BSND Q & K [B, S, H, D] directly into BNSD [B, H, M*num_blocks, D].
++
++    When ``0 < split_offset < block_size`` (non-128-aligned text prefix), each 128-token block
++    is split at ``split_offset`` into two pure 2D-tile sub-blocks (M=2) in one HBM pass so
++    straddling tokens (e.g. left-edge 8-token strips when prefix_len=120) are never diluted
++    by adjacent opposite-edge tiles.
++    """
++    global _BSND_POOL_TRITON_UNSUPPORTED
++    bsz, seq_len, num_heads, head_dim = q.shape
++    num_blocks = math.ceil(seq_len / block_size)
++    use_split2 = 0 < split_offset < block_size
++    if (
++        use_triton
++        and q.device.type == "npu"
++        and not _BSND_POOL_TRITON_UNSUPPORTED
++        and q.shape == k.shape
++        and q.dtype == k.dtype
++        and q.is_contiguous()
++        and k.is_contiguous()
++        and block_size % pool_stride == 0
++        and head_dim > 0
++        and (head_dim & (head_dim - 1)) == 0
++    ):
++        kernel = _get_bsnd_qk_split2_triton_kernel() if use_split2 else _get_bsnd_qk_pool_triton_kernel()
++        if kernel is not None:
++            if num_heads % 8 == 0 and head_dim <= 128:
++                gh = 8
++            elif num_heads % 4 == 0:
++                gh = 4
++            elif num_heads % 2 == 0:
++                gh = 2
++            else:
++                gh = 1
++            head_groups = num_heads // gh
++            n_steps = block_size // pool_stride
++            bt = 8 if n_steps >= 8 else (4 if n_steps >= 4 else (2 if n_steps >= 2 else 1))
++            out_blocks = 2 * num_blocks if use_split2 else num_blocks
++            q_out = torch.empty((bsz, num_heads, out_blocks, head_dim), dtype=q.dtype, device=q.device)
++            k_out = torch.empty((bsz, num_heads, out_blocks, head_dim), dtype=k.dtype, device=k.device)
++            try:
++                if use_split2:
++                    kernel[(num_blocks, bsz * head_groups)](
++                        q,
++                        k,
++                        q_out,
++                        k_out,
++                        seq_len,
++                        split_offset,
++                        q.stride(0),
++                        q.stride(1),
++                        q_out.stride(0),
++                        q_out.stride(1),
++                        head_groups,
++                        BLOCK_SIZE=block_size,
++                        POOL_STRIDE=pool_stride,
++                        GH=gh,
++                        HEAD_DIM=head_dim,
++                        BT=bt,
++                    )
++                else:
++                    kernel[(num_blocks, bsz * head_groups)](
++                        q,
++                        k,
++                        q_out,
++                        k_out,
++                        seq_len,
++                        q.stride(0),
++                        q.stride(1),
++                        q_out.stride(0),
++                        q_out.stride(1),
++                        head_groups,
++                        BLOCK_SIZE=block_size,
++                        POOL_STRIDE=pool_stride,
++                        GH=gh,
++                        HEAD_DIM=head_dim,
++                        BT=bt,
++                    )
++                return q_out, k_out
++            except Exception as exc:
++                _BSND_POOL_TRITON_UNSUPPORTED = True
++                logger.warning_once(
++                    "BSND Triton block-mean-pool failed (%s); falling back to PyTorch BSND pool.",
++                    exc,
++                )
++    if use_split2:
++        return (
++            _bsnd_block_split2_mean_pool_torch(q, block_size, split_offset, pool_stride),
++            _bsnd_block_split2_mean_pool_torch(k, block_size, split_offset, pool_stride),
++        )
++    return (
++        _bsnd_block_mean_pool_torch(q, block_size, pool_stride),
++        _bsnd_block_mean_pool_torch(k, block_size, pool_stride),
++    )
++
++
++def _build_smask_from_topk(
++    topk_idx: torch.Tensor,
++    num_blocks: int,
++    n_txt_blocks: int,
++    *,
++    keep_diag: bool = True,
++    keep_tridiag: bool = True,
++    pin_text: bool = True,
++    pin_text_rows: bool = True,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Build 32-aligned int8 smask [B, H, N_blk, align32] and int32 sct [B, H, N_blk] for AdaBSA."""
++    bsz, head_num = topk_idx.shape[0], topk_idx.shape[1]
++    align32 = ((num_blocks + 31) // 32) * 32
++    smask = torch.zeros((bsz, head_num, num_blocks, align32), dtype=torch.int8, device=topk_idx.device)
++    idx_i64 = topk_idx if topk_idx.dtype == torch.int64 else topk_idx.to(torch.int64)
++    smask.scatter_(-1, idx_i64, 1)
++    if keep_diag or keep_tridiag:
++        # Use 4D scatter_ instead of advanced indexing smask[:, :, diag, diag] = 1:
++        # on Ascend A3, aclnnIndexPut cliffs 26x at H=56 (3.39 ms vs 0.08 ms for scatter_).
++        diag_col, prev_col, next_col = _get_cached_diag_indices(num_blocks, topk_idx.device)
++        if keep_diag:
++            smask.scatter_(-1, diag_col.expand(bsz, head_num, num_blocks, 1), 1)
++        if keep_tridiag:
++            smask.scatter_(-1, prev_col.expand(bsz, head_num, num_blocks, 1), 1)
++            smask.scatter_(-1, next_col.expand(bsz, head_num, num_blocks, 1), 1)
++    if n_txt_blocks > 0 and pin_text:
++        smask[:, :, :, :n_txt_blocks] = 1
++        if pin_text_rows:
++            smask[:, :, :n_txt_blocks, :num_blocks] = 1
++    else:
++        smask[:, :, :, 0] = 1
++    # Padding columns [num_blocks:align32] are guaranteed 0 -> full-row sum avoids slice copy.
++    sct = smask.sum(dim=-1, dtype=torch.int32).contiguous()
++    return smask, sct
++
++
++def _estimate_mask_bsnd_pool(
++    q_c: torch.Tensor,
++    k_c: torch.Tensor,
++    *,
++    scale: float,
++    sparsity: float,
++    cdf_threshold: float,
++    block_size: int,
++    n_txt_blocks: int,
++    prefix_len: int = 0,
++    pool_stride: int = 1,
++    use_split2: bool = True,
++    use_triton: bool = True,
++    fp32_matmul: bool = False,
++    keep_diag: bool = True,
++    keep_tridiag: bool = True,
++    pin_text: bool = True,
++    pin_text_rows: bool = True,
++    save_topk: bool = False,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
++    """Zero-full-transpose BSND block-mean-pool mask estimator for native BSND AdaBSA."""
++    bsz, seq_len, head_num, _ = q_c.shape
++    num_blocks = math.ceil(seq_len / block_size)
++    split_offset = (prefix_len % block_size) if (use_split2 and prefix_len > 0) else 0
++    q_pool, k_pool = _bsnd_qk_block_mean_pool(
++        q_c, k_c, block_size, pool_stride, split_offset=split_offset, use_triton=use_triton
++    )
++    if fp32_matmul:
++        raw_scores = torch.matmul(q_pool.float(), k_pool.float().transpose(-1, -2))
++    else:
++        raw_scores = torch.matmul(q_pool, k_pool.transpose(-1, -2))
++    if split_offset > 0:
++        # Reduce 2x2 tile-aligned sub-blocks via hardware MaxPool2D -> [B, H, N_blk, N_blk].
++        scores = torch.nn.functional.max_pool2d(raw_scores, kernel_size=2, stride=2).float()
++    else:
++        scores = raw_scores if raw_scores.dtype == torch.float32 else raw_scores.float()
++
++    eff_tridiag = bool(keep_tridiag and (prefix_len % block_size != 0))
++    keep_k = max(1, min(num_blocks, math.ceil(num_blocks * (1.0 - sparsity))))
++    if cdf_threshold < 1.0:
++        probs = torch.softmax(scores * scale, dim=-1)
++        sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
++        cumsum = torch.cumsum(sorted_probs, dim=-1)
++        # Keep every block up to and including the first block crossing cdf_threshold,
++        # floored by keep_k so row_sparse lower bound is always respected.
++        cdf_keep = (cumsum - sorted_probs) < cdf_threshold
++        cdf_keep[..., :keep_k] = True
++        align32 = ((num_blocks + 31) // 32) * 32
++        smask = torch.zeros((bsz, head_num, num_blocks, align32), dtype=torch.int8, device=q_c.device)
++        smask.scatter_(-1, sorted_idx, cdf_keep.to(torch.int8))
++        if keep_diag or eff_tridiag:
++            diag_col, prev_col, next_col = _get_cached_diag_indices(num_blocks, q_c.device)
++            if keep_diag:
++                smask.scatter_(-1, diag_col.expand(bsz, head_num, num_blocks, 1), 1)
++            if eff_tridiag:
++                smask.scatter_(-1, prev_col.expand(bsz, head_num, num_blocks, 1), 1)
++                smask.scatter_(-1, next_col.expand(bsz, head_num, num_blocks, 1), 1)
++        if n_txt_blocks > 0 and pin_text:
++            smask[:, :, :, :n_txt_blocks] = 1
++            if pin_text_rows:
++                smask[:, :, :n_txt_blocks, :num_blocks] = 1
++        else:
++            smask[:, :, :, 0] = 1
++        sct = smask.sum(dim=-1, dtype=torch.int32).contiguous()
++        return smask, sct, None
++
++    need_sorted = bool(save_topk and num_blocks <= 32767)
++    topk_idx = torch.topk(scores, k=keep_k, dim=-1, sorted=need_sorted).indices
++    smask, sct = _build_smask_from_topk(
++        topk_idx,
++        num_blocks,
++        n_txt_blocks,
++        keep_diag=keep_diag,
++        keep_tridiag=eff_tridiag,
++        pin_text=pin_text,
++        pin_text_rows=pin_text_rows,
++    )
++    topk_saved = topk_idx.to(torch.int16).contiguous() if need_sorted else None
++    return smask, sct, topk_saved
+ 
+ 
+ @functools.lru_cache(maxsize=32)
+@@ -1016,6 +1474,19 @@
+ 
+             # Resolve cross-step AdaBSA mask cache first so native BSND reuse steps skip Q/K transposes!
+             mask_reuse_raw = os.getenv("VLLM_OMNI_ADABSA_MASK_REUSE", "").strip()
++            pin_text = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0"
++            pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
++            bsnd_pool_raw = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL", "0").strip()
++            use_bsnd_pool = bsnd_pool_raw not in ("", "0", "false", "False")
++            bsnd_pool_stride = int(os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_STRIDE", "1") or "1")
++            if bsnd_pool_stride <= 0 or _BLOCK_SIZE % bsnd_pool_stride != 0:
++                bsnd_pool_stride = 1
++            bsnd_pool_triton = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_TRITON", "1") != "0"
++            bsnd_pool_fp32 = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_FP32", "0") == "1"
++            bsnd_pool_keep_diag = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_KEEP_DIAG", "1") != "0"
++            bsnd_pool_split2 = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_SPLIT2", "1") != "0"
++            bsnd_pool_tridiag = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_TRIDIAG", "1") != "0"
++
+             smask = None
+             sct = None
+             mask_cache_key = (seq_len, head_num, n_txt_blocks, str(q.device))
+@@ -1052,6 +1523,31 @@
+                     and cached_mask[1] == mask_cache_key
+                 ):
+                     smask, sct = cached_mask[2], cached_mask[3]
++                    cached_sp = cached_mask[4] if len(cached_mask) >= 5 else eff_sparsity
++                    cached_topk = cached_mask[5] if len(cached_mask) >= 6 else None
++                    # When reusing an earlier lower-sparsity mask (e.g. Step 0 sp=0.80 -> Step 1 sp=0.92),
++                    # trim the saved sorted top-k ranking in ~0.03 ms so Step 1 gets full tighter sparsity.
++                    if cached_topk is not None and eff_sparsity > cached_sp + 1e-6:
++                        new_keep_k = max(1, min(num_blocks, math.ceil(num_blocks * (1.0 - eff_sparsity))))
++                        if new_keep_k < cached_topk.shape[-1]:
++                            trimmed_topk = cached_topk[..., :new_keep_k]
++                            smask, sct = _build_smask_from_topk(
++                                trimmed_topk,
++                                num_blocks,
++                                n_txt_blocks,
++                                keep_diag=bsnd_pool_keep_diag,
++                                keep_tridiag=(bsnd_pool_tridiag and (prefix_len % _BLOCK_SIZE != 0)),
++                                pin_text=pin_text,
++                                pin_text_rows=pin_rows,
++                            )
++                            mask_cache[chunk_idx] = (
++                                step_idx,
++                                mask_cache_key,
++                                smask,
++                                sct,
++                                eff_sparsity,
++                                trimmed_topk,
++                            )
+                 elif chunk_idx == 0 and cached_mask is not None and cached_mask[0] >= step_idx:
+                     mask_cache.clear()
+ 
+@@ -1062,31 +1558,64 @@
+                 q_bnsd_est = None
+                 k_bnsd_est = None
+                 if smask is None or sct is None:
+-                    # Only transpose Q & K for bug-free BNSD sparse_block_estimate; V & Output stay BSND!
+-                    q_bnsd_est = q_c.transpose(1, 2).contiguous()
+-                    k_bnsd_est = k_c.transpose(1, 2).contiguous()
+-                    smask, sct = get_estimate_mask(
+-                        q_bnsd_est,
+-                        k_bnsd_est,
+-                        None,
+-                        scale=self.softmax_scale,
+-                        head_num=head_num,
+-                        is_causal=False,
+-                        input_layout="BNSD",
+-                        sparsity=eff_sparsity,
+-                        cdf_threshold=cdf_threshold,
+-                        sparse_size=_BLOCK_SIZE,
+-                        stride=stride,
+-                    )
+-                    if n_txt_blocks > 0 and os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0":
+-                        pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
+-                        if n_txt_blocks > 1 or pin_rows:
+-                            smask[:, :, :, :n_txt_blocks] = 1
+-                            if pin_rows:
+-                                smask[:, :, :n_txt_blocks, :num_blocks] = 1
+-                            sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
++                    topk_saved = None
++                    if use_bsnd_pool:
++                        save_topk = (
++                            mask_cache is not None
++                            and step_idx is not None
++                            and (step_idx > 0 or 0 in refresh_steps)
++                        )
++                        smask, sct, topk_saved = _estimate_mask_bsnd_pool(
++                            q_c,
++                            k_c,
++                            scale=self.softmax_scale,
++                            sparsity=eff_sparsity,
++                            cdf_threshold=cdf_threshold,
++                            block_size=_BLOCK_SIZE,
++                            n_txt_blocks=n_txt_blocks,
++                            prefix_len=prefix_len,
++                            pool_stride=bsnd_pool_stride,
++                            use_split2=bsnd_pool_split2,
++                            use_triton=bsnd_pool_triton,
++                            fp32_matmul=bsnd_pool_fp32,
++                            keep_diag=bsnd_pool_keep_diag,
++                            keep_tridiag=bsnd_pool_tridiag,
++                            pin_text=pin_text,
++                            pin_text_rows=pin_rows,
++                            save_topk=save_topk,
++                        )
++                    else:
++                        # Only transpose Q & K for bug-free BNSD sparse_block_estimate; V & Output stay BSND!
++                        q_bnsd_est = q_c.transpose(1, 2).contiguous()
++                        k_bnsd_est = k_c.transpose(1, 2).contiguous()
++                        smask, sct = get_estimate_mask(
++                            q_bnsd_est,
++                            k_bnsd_est,
++                            None,
++                            scale=self.softmax_scale,
++                            head_num=head_num,
++                            is_causal=False,
++                            input_layout="BNSD",
++                            sparsity=eff_sparsity,
++                            cdf_threshold=cdf_threshold,
++                            sparse_size=_BLOCK_SIZE,
++                            stride=stride,
++                        )
++                        if n_txt_blocks > 0 and pin_text:
++                            if n_txt_blocks > 1 or pin_rows:
++                                smask[:, :, :, :n_txt_blocks] = 1
++                                if pin_rows:
++                                    smask[:, :, :n_txt_blocks, :num_blocks] = 1
++                                sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
+                     if mask_cache is not None and step_idx is not None and (step_idx > 0 or 0 in refresh_steps):
+-                        mask_cache[chunk_idx] = (step_idx, mask_cache_key, smask, sct)
++                        mask_cache[chunk_idx] = (
++                            step_idx,
++                            mask_cache_key,
++                            smask,
++                            sct,
++                            eff_sparsity,
++                            topk_saved,
++                        )
+ 
+                 # Opt-in CANN 9.2.1 native npu_block_sparse_attention (BNSD, inner_precise=0) on
+                 # mask-refresh calls where Q/K BNSD are ALREADY materialized (beats MindIE-SD BSND
+diff --git a/vllm_omni/diffusion/models/minimax_h3/step_residual_cache.py b/vllm_omni/diffusion/models/minimax_h3/step_residual_cache.py
+--- a/vllm_omni/diffusion/models/minimax_h3/step_residual_cache.py
++++ b/vllm_omni/diffusion/models/minimax_h3/step_residual_cache.py
+@@ -13,6 +13,8 @@
+    (DBCache / TeaCache / TaylorSeer style; **1 tensor = ~85 MiB per range**):
+      - ``steps=3,5;ranges=10-40`` (half-open ``[10, 40)`` skipped on steps 3 & 5)
+      - ``3:14-36,5:8-42;scale=1.0;taylor=0.25`` (per-step ranges + 1st-order Taylor)
++     - ``2:2-10,3:10-18,4:2-10;taylor=0.5;sigma=1;max_alpha=0.85``
++       (sigma-weighted 1st-order TaylorSeer using live ``denoise_timestep``)
+      - ``4:8-22+28-42;scales=4:0.95;rel_l1=0.12`` (multiple ranges, per-step scale,
+        optional TeaCache-style relative-L1 gate synchronized across SP ranks)
+ 
+@@ -21,13 +23,21 @@
+    AdaBSA, and O_proj — while modulating the cached attention output with the
+    current step's exact ``gate_msa`` and running MLP/FFN 100% fresh):
+      - ``steps=3,5;layers=10-40:2`` (half-open range with optional stride)
+-     - ``3:14-36:2,5:8-42;scale=1.0;taylor=0.0``
++     - ``2:0-22,3:1-21:2,4:0-22;taylor=0.5;sigma=1;max_alpha=0.85``
+ 
+ 3. ``VLLM_OMNI_H3_FFN_CACHE`` — Selective per-layer pre-gate MLP/FFN reuse
+    (same syntax as ``VLLM_OMNI_H3_ATTN_CACHE``, keeping Attention 100% fresh).
+ 
+-4. ``VLLM_OMNI_H3_CACHE_QUANT`` — Optional cache tensor compression:
+-   ``none`` (default, exact BF16) or ``int8`` (per-row symmetric INT8, 2x less HBM).
++4. ``VLLM_OMNI_H3_CACHE_PRESET`` — Optional named Sigma-Weighted 1st-Order
++   TaylorSeer presets (``t1_safe``, ``t1_med``, ``t1_agg``, ``t1_block``,
++   ``t1_sweet``, ``t1_block_plus``). All presets keep ``L22..49`` and Step 5
++   100% full-compute to preserve 4K sharpness and typography. When set to a
++   non-empty preset name, it takes priority over launcher-default
++   ``ATTN_CACHE``/``CACHE_QUANT`` vars.
++
++5. ``VLLM_OMNI_H3_CACHE_QUANT`` — Optional cache tensor compression:
++   ``none`` (default, exact BF16) or ``int8`` (per-row symmetric INT8, 2x less
++   HBM; uses fused ``torch_npu.npu_dynamic_quant`` on Ascend NPU).
+ """
+ 
+ from __future__ import annotations
+@@ -39,6 +49,63 @@
+ import torch.distributed as dist
+ 
+ _DEFAULT_NUM_BLOCKS = 50
++
++# Named Sigma-Weighted 1st-Order TaylorSeer presets for 6-step PDD MiniMax-H3-Image.
++# Every preset keeps L22..49 and Step 5 100% fresh, never skips a layer on 2
++# consecutive steps for FFN/Block caching, and fits <= 3.47 GiB cache HBM on
++# single-die USP=1 (<= R4 BF16 ATTN_CACHE baseline of 3.47 GiB).
++_CACHE_PRESETS: dict[str, dict[str, str]] = {
++    "t1_safe": {
++        "block": "",
++        "attn": "2:0-20,3:0-18:2,4:0-22;taylor=0.0",
++        "ffn": "2:2-14:2,3:3-15:2,4:2-16:2;taylor=0.5;sigma=1;max_alpha=0.80",
++        "quant": "int8",
++    },
++    "t1_med": {
++        "block": "",
++        "attn": "2:0-22,3:1-21:2,4:0-22;taylor=0.0",
++        "ffn": "2:0-18:2,3:1-19:2,4:0-20:2;taylor=0.5;sigma=1;max_alpha=0.85",
++        "quant": "int8",
++    },
++    "t1_agg": {
++        "block": "",
++        "attn": "2:0-22,3:0-20,4:0-22;taylor=0.0",
++        "ffn": "2:0-20:2,3:1-21:2,4:0-20:2;taylor=0.5;sigma=1;max_alpha=0.90",
++        "quant": "int8",
++    },
++    # Ultra-low-HBM dual-range interleaved Block + Attn Sigma-TaylorSeer (~2.15 GiB
++    # on USP=1, -1.32 GiB below R4 baseline): Range A [2,10) skips Steps 2 & 4,
++    # Range B [10,18) skips Step 3 (records clean on Steps 1 & 2, zero double-approx).
++    "t1_block": {
++        "block": "2:2-10,3:10-18,4:2-10;taylor=0.5;sigma=1;max_alpha=0.85",
++        "attn": "2:18-22,4:10-22;taylor=0.5;sigma=1;max_alpha=0.85",
++        "ffn": "",
++        "quant": "int8",
++    },
++    # Sweet-spot preset built on Cand 2's 109.1%-sharp BLOCK ranges (L2..17 strictly
++    # untouched on L0..1 & L18..21) + expanded L0..1/L18..21 ATTN + interleaved L18..21
++    # FFN Sigma-TaylorSeer (44 Attn + 30 FFN skips, zero double-approx, zero consecutive
++    # skips, ~2.81 GiB INT8 cache on USP=1 = -0.66 GiB below R4 baseline!).
++    "t1_sweet": {
++        "block": "2:2-10,3:10-18,4:2-10;taylor=0.5;sigma=1;max_alpha=0.85",
++        "attn": "2:0-2+18-22,4:0-2+10-22;taylor=0.5;sigma=1;max_alpha=0.85",
++        "ffn": "2:18-22:2,3:19-22:2,4:18-22:2;taylor=0.5;sigma=1;max_alpha=0.85",
++        "quant": "int8",
++    },
++    # Aggressive L22+-protected dual-range interleaved Block + Attn Sigma-TaylorSeer
++    # (~1.82 GiB on USP=1, -1.65 GiB below R4 baseline; 32 full blocks + 10 extra Attn
++    # skipped; L0, L22..49, and Step 5 100% fresh; strictly disjoint ranges).
++    "t1_block_plus": {
++        "block": "2:1-12,3:12-22,4:1-12;taylor=0.5;sigma=1;max_alpha=0.85",
++        "attn": "4:12-22;taylor=0.5;sigma=1;max_alpha=0.85",
++        "ffn": "",
++        "quant": "int8",
++    },
++}
++
++
++def _parse_bool(val: str) -> bool:
++    return val.strip().lower() not in ("", "0", "false", "no", "off")
+ 
+ 
+ def _parse_int_list(expr: str) -> list[int]:
+@@ -102,12 +169,49 @@
+     return out
+ 
+ 
++def _compute_record_steps(reuse_steps: set[int] | frozenset[int], need_order2: bool) -> frozenset[int]:
++    """Compute the exact minimal set of fresh steps that must be recorded before reuse.
++
++    For each reuse step ``r``, walks backward over non-reuse steps ``s < r`` and
++    marks the last 1 step (0th-order) or last 2 steps (1st-order Taylor) as
++    required. Eliminates wasted HBM retention and quantization ops on early steps
++    whose values would be overwritten before any reuse occurs.
++    """
++    needed: set[int] = set()
++    k = 2 if need_order2 else 1
++    for r in sorted(reuse_steps):
++        found = 0
++        for s in range(r - 1, -1, -1):
++            if s in reuse_steps:
++                continue
++            needed.add(s)
++            found += 1
++            if found >= k:
++                break
++    return frozenset(needed)
++
++
++def _current_forward_sigma() -> float | None:
++    try:
++        from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
++
++        if is_forward_context_available():
++            val = get_forward_context().denoise_timestep
++            if val is not None:
++                return float(val)
++    except Exception:
++        pass
++    return None
++
++
+ @dataclass
+ class _BlockCacheSpec:
+     step_ranges: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+     default_scale: float = 1.0
+     step_scales: dict[int, float] = field(default_factory=dict)
+     taylor: float = 0.0
++    sigma_weighted: bool = False
++    max_alpha: float = 1.0
+     rel_l1: float = 0.0
+ 
+ 
+@@ -117,6 +221,8 @@
+     default_scale: float = 1.0
+     step_scales: dict[int, float] = field(default_factory=dict)
+     taylor: float = 0.0
++    sigma_weighted: bool = False
++    max_alpha: float = 1.0
+ 
+ 
+ def parse_block_cache_spec(raw: str, num_blocks: int = _DEFAULT_NUM_BLOCKS) -> _BlockCacheSpec | None:
+@@ -143,6 +249,10 @@
+                 spec.step_scales.update(_parse_scales(val))
+             elif k == "taylor":
+                 spec.taylor = float(val)
++            elif k in ("sigma", "sigma_weighted"):
++                spec.sigma_weighted = _parse_bool(val)
++            elif k == "max_alpha":
++                spec.max_alpha = float(val)
+             elif k in ("rel_l1", "l1", "thresh"):
+                 spec.rel_l1 = float(val)
+             else:
+@@ -188,6 +298,10 @@
+                 spec.step_scales.update(_parse_scales(val))
+             elif k == "taylor":
+                 spec.taylor = float(val)
++            elif k in ("sigma", "sigma_weighted"):
++                spec.sigma_weighted = _parse_bool(val)
++            elif k == "max_alpha":
++                spec.max_alpha = float(val)
+             else:
+                 raise ValueError(f"Unknown layer cache key {key!r} in {raw!r}")
+         else:
+@@ -210,17 +324,95 @@
+ def _pack_tensor(t: torch.Tensor, quant: str) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.dtype]:
+     t = t.detach()
+     if quant == "int8":
++        if t.device.type == "npu" and t.ndim == 2 and t.dtype in (torch.bfloat16, torch.float16):
++            try:
++                import torch_npu
++
++                q, scale = torch_npu.npu_dynamic_quant(t if t.is_contiguous() else t.contiguous())
++                return (q, scale.unsqueeze(-1).to(t.dtype), t.dtype)
++            except Exception:
++                pass
+         scale = t.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp_min(1e-6) / 127.0
+         q = torch.round(t.to(torch.float32) / scale).clamp(-127, 127).to(torch.int8)
+-        return (q, scale.to(torch.bfloat16), t.dtype)
++        return (q, scale.to(t.dtype), t.dtype)
+     return t
+ 
+ 
+ def _unpack_tensor(entry: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.dtype]) -> torch.Tensor:
+     if isinstance(entry, tuple):
+         q, scale, orig_dtype = entry
+-        return (q.to(scale.dtype) * scale).to(orig_dtype)
++        out = q.to(scale.dtype) * scale
++        return out if out.dtype == orig_dtype else out.to(orig_dtype)
+     return entry
++
++
++# History slot: (packed_tensor, recorded_step_idx, recorded_sigma_or_None)
++_HistorySlot = tuple[object, int, float | None]
++
++
++def _resolve_taylor_alpha(
++    slot1: _HistorySlot,
++    slot2: _HistorySlot,
++    *,
++    taylor: float,
++    sigma_weighted: bool,
++    max_alpha: float,
++    cur_step: int,
++    cur_sigma: float | None,
++) -> float:
++    """Compute effective 1st-order Taylor coefficient ``alpha`` for ``f1 + alpha * (f1 - f2)``.
++
++    When ``sigma_weighted=True`` and strictly-spaced sigmas are available from the
++    denoise loop (e.g., MiniMax-H3 PDD's non-uniform 6-step grid), computes:
++        ``alpha = clamp(taylor * (sigma_cur - sigma_1) / (sigma_1 - sigma_2), 0, max_alpha)``
++    Falls back to step-spacing ratio if ``sigma_weighted=True`` without sigmas,
++    or to fixed ``taylor`` when ``sigma_weighted=False``.
++    """
++    if taylor == 0.0:
++        return 0.0
++    if not sigma_weighted:
++        return taylor
++    _, s1, sig1 = slot1
++    _, s2, sig2 = slot2
++    if cur_sigma is not None and sig1 is not None and sig2 is not None:
++        denom = sig1 - sig2
++        if abs(denom) > 1e-6:
++            ratio = (cur_sigma - sig1) / denom
++            return max(0.0, min(max_alpha, taylor * ratio))
++    step_denom = s1 - s2
++    if step_denom > 0:
++        ratio = (cur_step - s1) / float(step_denom)
++        return max(0.0, min(max_alpha, taylor * ratio))
++    return max(0.0, min(max_alpha, taylor))
++
++
++def _extrapolate_slots(
++    slot1: _HistorySlot,
++    slot2: _HistorySlot | None,
++    *,
++    taylor: float,
++    sigma_weighted: bool,
++    max_alpha: float,
++    cur_step: int,
++    cur_sigma: float | None,
++) -> torch.Tensor:
++    out = _unpack_tensor(slot1[0])
++    if taylor == 0.0 or slot2 is None:
++        return out
++    alpha = _resolve_taylor_alpha(
++        slot1,
++        slot2,
++        taylor=taylor,
++        sigma_weighted=sigma_weighted,
++        max_alpha=max_alpha,
++        cur_step=cur_step,
++        cur_sigma=cur_sigma,
++    )
++    if alpha == 0.0:
++        return out
++    prev2 = _unpack_tensor(slot2[0])
++    # Avoid extra FP32 full-tensor allocation while keeping exact 1st-order extrapolation.
++    return out.add(out.sub(prev2), alpha=alpha)
+ 
+ 
+ class MiniMaxH3StepResidualCache:
+@@ -240,40 +432,60 @@
+         self.quant = quant
+ 
+         self._cur_step: int | None = None
+-
+-        # Precompute last reuse step for each key so entries are evicted
+-        # immediately after their final use (minimizes peak HBM).
++        self._cur_sigma: float | None = None
++
++        # Precompute last reuse step & minimal required record steps for each key
++        # so tensors are only recorded when actually needed and evicted immediately
++        # after their final use (minimizes peak HBM and quantize ops).
+         self._block_max_reuse: dict[tuple[int, int], int] = {}
++        self._block_record_steps: dict[tuple[int, int], frozenset[int]] = {}
+         if block_spec is not None:
++            rng_reuse_steps: dict[tuple[int, int], set[int]] = {}
+             for s, rngs in block_spec.step_ranges.items():
+                 for rng in rngs:
++                    rng_reuse_steps.setdefault(rng, set()).add(s)
+                     if s > self._block_max_reuse.get(rng, -1):
+                         self._block_max_reuse[rng] = s
++            need_o2 = block_spec.taylor != 0.0
++            for rng, rsteps in rng_reuse_steps.items():
++                self._block_record_steps[rng] = _compute_record_steps(rsteps, need_o2)
+ 
+         self._attn_max_reuse: dict[int, int] = {}
++        self._attn_record_steps: dict[int, frozenset[int]] = {}
+         if attn_spec is not None:
++            layer_reuse_steps: dict[int, set[int]] = {}
+             for s, layers in attn_spec.step_layers.items():
+                 for idx in layers:
++                    layer_reuse_steps.setdefault(idx, set()).add(s)
+                     if s > self._attn_max_reuse.get(idx, -1):
+                         self._attn_max_reuse[idx] = s
++            need_o2 = attn_spec.taylor != 0.0
++            for idx, rsteps in layer_reuse_steps.items():
++                self._attn_record_steps[idx] = _compute_record_steps(rsteps, need_o2)
+ 
+         self._ffn_max_reuse: dict[int, int] = {}
++        self._ffn_record_steps: dict[int, frozenset[int]] = {}
+         if ffn_spec is not None:
++            layer_reuse_steps = {}
+             for s, layers in ffn_spec.step_layers.items():
+                 for idx in layers:
++                    layer_reuse_steps.setdefault(idx, set()).add(s)
+                     if s > self._ffn_max_reuse.get(idx, -1):
+                         self._ffn_max_reuse[idx] = s
+-
+-        # Stored deltas: key -> (prev1, prev2_or_None)
+-        self._block_deltas: dict[tuple[int, int], tuple[object, object | None]] = {}
++            need_o2 = ffn_spec.taylor != 0.0
++            for idx, rsteps in layer_reuse_steps.items():
++                self._ffn_record_steps[idx] = _compute_record_steps(rsteps, need_o2)
++
++        # Stored history: key -> (slot1, slot2_or_None)
++        self._block_deltas: dict[tuple[int, int], tuple[_HistorySlot, _HistorySlot | None]] = {}
+         self._block_entries_prev: dict[tuple[int, int], torch.Tensor] = {}
+         self._active_range_starts: dict[int, list[tuple[int, int]]] = {}
+         self._active_range_ends: dict[int, list[tuple[int, int]]] = {}
+         self._step_reuse_starts: dict[int, int] = {}
+         self._range_entry_hidden: dict[tuple[int, int], torch.Tensor] = {}
+ 
+-        self._attn_store: dict[int, tuple[object, object | None]] = {}
+-        self._ffn_store: dict[int, tuple[object, object | None]] = {}
++        self._attn_store: dict[int, tuple[_HistorySlot, _HistorySlot | None]] = {}
++        self._ffn_store: dict[int, tuple[_HistorySlot, _HistorySlot | None]] = {}
+ 
+         # Active step sets for O(1) lookup inside block forward
+         self._step_attn_reuse: frozenset[int] = frozenset()
+@@ -286,9 +498,26 @@
+ 
+     @classmethod
+     def from_env(cls, num_blocks: int = _DEFAULT_NUM_BLOCKS) -> MiniMaxH3StepResidualCache | None:
+-        raw_block = os.getenv("VLLM_OMNI_H3_BLOCK_CACHE", "")
+-        raw_attn = os.getenv("VLLM_OMNI_H3_ATTN_CACHE", "")
+-        raw_ffn = os.getenv("VLLM_OMNI_H3_FFN_CACHE", "")
++        preset_name = os.getenv("VLLM_OMNI_H3_CACHE_PRESET", "").strip().lower()
++        preset: dict[str, str] | None = None
++        if preset_name and preset_name not in ("0", "off", "false", "none"):
++            preset = _CACHE_PRESETS.get(preset_name)
++            if preset is None:
++                raise ValueError(
++                    f"Unknown VLLM_OMNI_H3_CACHE_PRESET={preset_name!r}; expected one of {sorted(_CACHE_PRESETS)}"
++                )
++
++        if preset is not None:
++            raw_block = preset["block"]
++            raw_attn = preset["attn"]
++            raw_ffn = preset["ffn"]
++            quant = preset["quant"]
++        else:
++            raw_block = os.getenv("VLLM_OMNI_H3_BLOCK_CACHE", "")
++            raw_attn = os.getenv("VLLM_OMNI_H3_ATTN_CACHE", "")
++            raw_ffn = os.getenv("VLLM_OMNI_H3_FFN_CACHE", "")
++            quant = os.getenv("VLLM_OMNI_H3_CACHE_QUANT", "none").strip().lower()
++
+         if not (raw_block or raw_attn or raw_ffn):
+             return None
+         block_spec = parse_block_cache_spec(raw_block, num_blocks=num_blocks)
+@@ -296,7 +525,6 @@
+         ffn_spec = parse_layer_cache_spec(raw_ffn, num_blocks=num_blocks)
+         if block_spec is None and attn_spec is None and ffn_spec is None:
+             return None
+-        quant = os.getenv("VLLM_OMNI_H3_CACHE_QUANT", "none").strip().lower()
+         if quant not in ("none", "int8"):
+             quant = "none"
+         return cls(block_spec=block_spec, attn_spec=attn_spec, ffn_spec=ffn_spec, quant=quant)
+@@ -312,9 +540,11 @@
+         self._step_reuse_starts.clear()
+         self._step_attn_reuse = frozenset()
+         self._step_ffn_reuse = frozenset()
+-
+-    def begin_step(self, step: int | None) -> None:
++        self._cur_sigma = None
++
++    def begin_step(self, step: int | None, sigma: float | None = None) -> None:
+         self._cur_step = step
++        self._cur_sigma = float(sigma) if sigma is not None else _current_forward_sigma()
+         self._range_entry_hidden.clear()
+         self._active_range_starts.clear()
+         self._active_range_ends.clear()
+@@ -330,13 +560,17 @@
+             for lo, hi in reuse_today:
+                 if (lo, hi) in self._block_deltas:
+                     self._step_reuse_starts[lo] = hi
+-            # Record any range that is NOT skipped today and still has a future reuse step.
++            # Record any range needed for future reuse (respecting minimal record steps,
++            # or always when rel_l1 dynamic gating is enabled).
+             for rng, max_s in self._block_max_reuse.items():
+-                if step < max_s and rng not in reuse_today:
+-                    lo, hi = rng
+-                    self._active_range_starts.setdefault(lo, []).append(rng)
+-                    self._active_range_ends.setdefault(hi - 1, []).append(rng)
+-                elif step < max_s and rng in reuse_today and self.block_spec.rel_l1 > 0.0:
++                if step >= max_s:
++                    continue
++                if rng not in reuse_today:
++                    if self.block_spec.rel_l1 > 0.0 or step in self._block_record_steps.get(rng, ()):
++                        lo, hi = rng
++                        self._active_range_starts.setdefault(lo, []).append(rng)
++                        self._active_range_ends.setdefault(hi - 1, []).append(rng)
++                elif self.block_spec.rel_l1 > 0.0:
+                     # If rel_l1 gate declines reuse, we must be ready to record fresh delta.
+                     lo, hi = rng
+                     self._active_range_starts.setdefault(lo, []).append(rng)
+@@ -400,11 +634,16 @@
+     def apply_block_range_delta(self, lo: int, hi: int, hidden: torch.Tensor) -> torch.Tensor:
+         assert self.block_spec is not None and self._cur_step is not None
+         rng = (lo, hi)
+-        prev1, prev2 = self._block_deltas[rng]
+-        delta = _unpack_tensor(prev1)
+-        if self.block_spec.taylor != 0.0 and prev2 is not None:
+-            delta2 = _unpack_tensor(prev2)
+-            delta = delta + self.block_spec.taylor * (delta - delta2)
++        slot1, slot2 = self._block_deltas[rng]
++        delta = _extrapolate_slots(
++            slot1,
++            slot2,
++            taylor=self.block_spec.taylor,
++            sigma_weighted=self.block_spec.sigma_weighted,
++            max_alpha=self.block_spec.max_alpha,
++            cur_step=self._cur_step,
++            cur_sigma=self._cur_sigma,
++        )
+         scale = self.block_spec.step_scales.get(self._cur_step, self.block_spec.default_scale)
+         out = hidden + delta if scale == 1.0 else hidden + delta * scale
+         self.block_skips += hi - lo
+@@ -424,7 +663,7 @@
+         rngs = self._active_range_ends.get(block_index)
+         if not rngs:
+             return
+-        assert self.block_spec is not None
++        assert self.block_spec is not None and self._cur_step is not None
+         keep_order2 = self.block_spec.taylor != 0.0
+         keep_entry = self.block_spec.rel_l1 > 0.0
+         for rng in rngs:
+@@ -432,9 +671,10 @@
+             if entry is None:
+                 continue
+             delta = _pack_tensor(hidden - entry, self.quant)
++            new_slot: _HistorySlot = (delta, self._cur_step, self._cur_sigma)
+             old = self._block_deltas.get(rng)
+             prev2 = old[0] if (keep_order2 and old is not None) else None
+-            self._block_deltas[rng] = (delta, prev2)
++            self._block_deltas[rng] = (new_slot, prev2)
+             if keep_entry:
+                 self._block_entries_prev[rng] = entry.detach()
+ 
+@@ -446,21 +686,28 @@
+     def should_record_attn(self, layer_index: int) -> bool:
+         if self._cur_step is None or self.attn_spec is None:
+             return False
+-        return self._cur_step < self._attn_max_reuse.get(layer_index, -1)
++        return self._cur_step in self._attn_record_steps.get(layer_index, ())
+ 
+     def put_attn(self, layer_index: int, attn_out: torch.Tensor) -> None:
+-        assert self.attn_spec is not None
++        assert self.attn_spec is not None and self._cur_step is not None
+         packed = _pack_tensor(attn_out, self.quant)
++        new_slot: _HistorySlot = (packed, self._cur_step, self._cur_sigma)
+         old = self._attn_store.get(layer_index)
+         prev2 = old[0] if (self.attn_spec.taylor != 0.0 and old is not None) else None
+-        self._attn_store[layer_index] = (packed, prev2)
++        self._attn_store[layer_index] = (new_slot, prev2)
+ 
+     def get_attn(self, layer_index: int) -> torch.Tensor:
+         assert self.attn_spec is not None and self._cur_step is not None
+-        prev1, prev2 = self._attn_store[layer_index]
+-        out = _unpack_tensor(prev1)
+-        if self.attn_spec.taylor != 0.0 and prev2 is not None:
+-            out = out + self.attn_spec.taylor * (out - _unpack_tensor(prev2))
++        slot1, slot2 = self._attn_store[layer_index]
++        out = _extrapolate_slots(
++            slot1,
++            slot2,
++            taylor=self.attn_spec.taylor,
++            sigma_weighted=self.attn_spec.sigma_weighted,
++            max_alpha=self.attn_spec.max_alpha,
++            cur_step=self._cur_step,
++            cur_sigma=self._cur_sigma,
++        )
+         scale = self.attn_spec.step_scales.get(self._cur_step, self.attn_spec.default_scale)
+         if scale != 1.0:
+             out = out * scale
+@@ -477,21 +724,28 @@
+     def should_record_ffn(self, layer_index: int) -> bool:
+         if self._cur_step is None or self.ffn_spec is None:
+             return False
+-        return self._cur_step < self._ffn_max_reuse.get(layer_index, -1)
++        return self._cur_step in self._ffn_record_steps.get(layer_index, ())
+ 
+     def put_ffn(self, layer_index: int, ffn_out: torch.Tensor) -> None:
+-        assert self.ffn_spec is not None
++        assert self.ffn_spec is not None and self._cur_step is not None
+         packed = _pack_tensor(ffn_out, self.quant)
++        new_slot: _HistorySlot = (packed, self._cur_step, self._cur_sigma)
+         old = self._ffn_store.get(layer_index)
+         prev2 = old[0] if (self.ffn_spec.taylor != 0.0 and old is not None) else None
+-        self._ffn_store[layer_index] = (packed, prev2)
++        self._ffn_store[layer_index] = (new_slot, prev2)
+ 
+     def get_ffn(self, layer_index: int) -> torch.Tensor:
+         assert self.ffn_spec is not None and self._cur_step is not None
+-        prev1, prev2 = self._ffn_store[layer_index]
+-        out = _unpack_tensor(prev1)
+-        if self.ffn_spec.taylor != 0.0 and prev2 is not None:
+-            out = out + self.ffn_spec.taylor * (out - _unpack_tensor(prev2))
++        slot1, slot2 = self._ffn_store[layer_index]
++        out = _extrapolate_slots(
++            slot1,
++            slot2,
++            taylor=self.ffn_spec.taylor,
++            sigma_weighted=self.ffn_spec.sigma_weighted,
++            max_alpha=self.ffn_spec.max_alpha,
++            cur_step=self._cur_step,
++            cur_sigma=self._cur_sigma,
++        )
+         scale = self.ffn_spec.step_scales.get(self._cur_step, self.ffn_spec.default_scale)
+         if scale != 1.0:
+             out = out * scale

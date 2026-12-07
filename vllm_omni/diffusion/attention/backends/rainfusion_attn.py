@@ -24,7 +24,6 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
-from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_METRICS
 
 logger = init_logger(__name__)
 
@@ -51,6 +50,464 @@ _RF_SINGLE_FRAME_PERM_CACHE: OrderedDict[
     tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, int]
 ] = OrderedDict()
 _RF_PERM_CACHE_MAX = 16
+
+_ADABSA_DIAG_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_BSND_POOL_TRITON_KERNEL: Any = None
+_BSND_SPLIT2_TRITON_KERNEL: Any = None
+_BSND_POOL_TRITON_UNSUPPORTED: bool = False
+
+
+def _get_cached_diag_indices(
+    num_blocks: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return cached (diag, prev_clamped, next_clamped) [1, 1, N, 1] int64 tensors for scatter_."""
+    key = (num_blocks, str(device))
+    cached = _ADABSA_DIAG_CACHE.get(key)
+    if cached is None:
+        base = torch.arange(num_blocks, device=device, dtype=torch.long)
+        diag = base.view(1, 1, num_blocks, 1)
+        prev_idx = (base - 1).clamp(min=0).view(1, 1, num_blocks, 1)
+        next_idx = (base + 1).clamp(max=max(0, num_blocks - 1)).view(1, 1, num_blocks, 1)
+        cached = (diag, prev_idx, next_idx)
+        if len(_ADABSA_DIAG_CACHE) >= 32:
+            _ADABSA_DIAG_CACHE.clear()
+        _ADABSA_DIAG_CACHE[key] = cached
+    return cached
+
+
+def _get_bsnd_qk_pool_triton_kernel() -> Any:
+    global _BSND_POOL_TRITON_KERNEL, _BSND_POOL_TRITON_UNSUPPORTED
+    if _BSND_POOL_TRITON_KERNEL is not None or _BSND_POOL_TRITON_UNSUPPORTED:
+        return _BSND_POOL_TRITON_KERNEL
+    try:
+        from vllm.triton_utils import tl, triton
+
+        @triton.jit
+        def _npu_bsnd_qk_block_mean_pool_kernel(
+            q_ptr,
+            k_ptr,
+            q_out_ptr,
+            k_out_ptr,
+            seq_len,
+            stride_b,
+            stride_s,
+            stride_out_b,
+            stride_out_h,
+            head_groups,
+            BLOCK_SIZE: tl.constexpr,
+            POOL_STRIDE: tl.constexpr,
+            GH: tl.constexpr,
+            HEAD_DIM: tl.constexpr,
+            BT: tl.constexpr,
+        ):
+            blk_idx = tl.program_id(0)
+            bg = tl.program_id(1)
+            b = bg // head_groups
+            h0 = (bg % head_groups) * GH
+            blk_start = blk_idx * BLOCK_SIZE
+            blk_end = tl.minimum(blk_start + BLOCK_SIZE, seq_len)
+            count = (blk_end - blk_start + POOL_STRIDE - 1) // POOL_STRIDE
+
+            col = tl.arange(0, GH * HEAD_DIM)
+            t_step = tl.arange(0, BT)
+            acc_q = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+            acc_k = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+
+            n_steps: tl.constexpr = BLOCK_SIZE // POOL_STRIDE
+            base_ptr_off = b * stride_b + h0 * HEAD_DIM + col[None, :]
+            for step_base in tl.static_range(0, n_steps, BT):
+                t_offs = blk_start + (step_base + t_step) * POOL_STRIDE
+                t_mask = t_offs < blk_end
+                ptrs_off = base_ptr_off + t_offs[:, None] * stride_s
+                qv = tl.load(q_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
+                kv = tl.load(k_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
+                acc_q += tl.sum(qv, axis=0)
+                acc_k += tl.sum(kv, axis=0)
+
+            inv_count = 1.0 / tl.maximum(count, 1).to(tl.float32)
+            q_mean = tl.reshape(acc_q * inv_count, (GH, HEAD_DIM))
+            k_mean = tl.reshape(acc_k * inv_count, (GH, HEAD_DIM))
+
+            gh_offs = tl.arange(0, GH)
+            d_offs = tl.arange(0, HEAD_DIM)
+            out_off = (
+                b * stride_out_b
+                + (h0 + gh_offs[:, None]) * stride_out_h
+                + blk_idx * HEAD_DIM
+                + d_offs[None, :]
+            )
+            tl.store(q_out_ptr + out_off, q_mean.to(q_out_ptr.dtype.element_ty))
+            tl.store(k_out_ptr + out_off, k_mean.to(k_out_ptr.dtype.element_ty))
+
+        _BSND_POOL_TRITON_KERNEL = _npu_bsnd_qk_block_mean_pool_kernel
+    except Exception:
+        _BSND_POOL_TRITON_UNSUPPORTED = True
+        return None
+    return _BSND_POOL_TRITON_KERNEL
+
+
+def _get_bsnd_qk_split2_triton_kernel() -> Any:
+    global _BSND_SPLIT2_TRITON_KERNEL, _BSND_POOL_TRITON_UNSUPPORTED
+    if _BSND_SPLIT2_TRITON_KERNEL is not None or _BSND_POOL_TRITON_UNSUPPORTED:
+        return _BSND_SPLIT2_TRITON_KERNEL
+    try:
+        from vllm.triton_utils import tl, triton
+
+        @triton.jit
+        def _npu_bsnd_qk_split2_pool_kernel(
+            q_ptr,
+            k_ptr,
+            q_out_ptr,
+            k_out_ptr,
+            seq_len,
+            split_offset,
+            stride_b,
+            stride_s,
+            stride_out_b,
+            stride_out_h,
+            head_groups,
+            BLOCK_SIZE: tl.constexpr,
+            POOL_STRIDE: tl.constexpr,
+            GH: tl.constexpr,
+            HEAD_DIM: tl.constexpr,
+            BT: tl.constexpr,
+        ):
+            blk_idx = tl.program_id(0)
+            bg = tl.program_id(1)
+            b = bg // head_groups
+            h0 = (bg % head_groups) * GH
+            blk_start = blk_idx * BLOCK_SIZE
+            blk_end = tl.minimum(blk_start + BLOCK_SIZE, seq_len)
+            split_pos = tl.minimum(blk_start + split_offset, blk_end)
+
+            col = tl.arange(0, GH * HEAD_DIM)
+            t_step = tl.arange(0, BT)
+            acc_qa = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+            acc_ka = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+            acc_qb = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+            acc_kb = tl.zeros((GH * HEAD_DIM,), dtype=tl.float32)
+
+            first_b_step = (split_pos - blk_start + POOL_STRIDE - 1) // POOL_STRIDE
+            total_steps = (blk_end - blk_start + POOL_STRIDE - 1) // POOL_STRIDE
+            cnt_a = first_b_step
+            cnt_b = tl.maximum(total_steps - first_b_step, 0)
+
+            n_steps: tl.constexpr = BLOCK_SIZE // POOL_STRIDE
+            base_ptr_off = b * stride_b + h0 * HEAD_DIM + col[None, :]
+            for step_base in tl.static_range(0, n_steps, BT):
+                t_offs = blk_start + (step_base + t_step) * POOL_STRIDE
+                t_mask = t_offs < blk_end
+                ma = ((t_offs < split_pos) & t_mask)[:, None].to(tl.float32)
+                mb = ((t_offs >= split_pos) & t_mask)[:, None].to(tl.float32)
+                ptrs_off = base_ptr_off + t_offs[:, None] * stride_s
+                qv = tl.load(q_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
+                kv = tl.load(k_ptr + ptrs_off, mask=t_mask[:, None], other=0.0).to(tl.float32)
+                acc_qa += tl.sum(qv * ma, axis=0)
+                acc_ka += tl.sum(kv * ma, axis=0)
+                acc_qb += tl.sum(qv * mb, axis=0)
+                acc_kb += tl.sum(kv * mb, axis=0)
+
+            inv_a = 1.0 / tl.maximum(cnt_a, 1).to(tl.float32)
+            qa_mean = acc_qa * inv_a
+            ka_mean = acc_ka * inv_a
+            has_b = cnt_b > 0
+            inv_b = 1.0 / tl.maximum(cnt_b, 1).to(tl.float32)
+            qb_mean = tl.where(has_b, acc_qb * inv_b, qa_mean)
+            kb_mean = tl.where(has_b, acc_kb * inv_b, ka_mean)
+
+            gh_offs = tl.arange(0, GH)
+            d_offs = tl.arange(0, HEAD_DIM)
+            out_a = (
+                b * stride_out_b
+                + (h0 + gh_offs[:, None]) * stride_out_h
+                + (2 * blk_idx) * HEAD_DIM
+                + d_offs[None, :]
+            )
+            out_b = out_a + HEAD_DIM
+            tl.store(q_out_ptr + out_a, tl.reshape(qa_mean, (GH, HEAD_DIM)).to(q_out_ptr.dtype.element_ty))
+            tl.store(k_out_ptr + out_a, tl.reshape(ka_mean, (GH, HEAD_DIM)).to(k_out_ptr.dtype.element_ty))
+            tl.store(q_out_ptr + out_b, tl.reshape(qb_mean, (GH, HEAD_DIM)).to(q_out_ptr.dtype.element_ty))
+            tl.store(k_out_ptr + out_b, tl.reshape(kb_mean, (GH, HEAD_DIM)).to(k_out_ptr.dtype.element_ty))
+
+        _BSND_SPLIT2_TRITON_KERNEL = _npu_bsnd_qk_split2_pool_kernel
+    except Exception:
+        _BSND_POOL_TRITON_UNSUPPORTED = True
+        return None
+    return _BSND_SPLIT2_TRITON_KERNEL
+
+
+def _bsnd_block_split2_mean_pool_torch(
+    x: torch.Tensor, block_size: int, split_offset: int, pool_stride: int = 1
+) -> torch.Tensor:
+    """Pool [B, S, H, D] into [B, H, 2*num_blocks, D] split at exact prefix_len % block_size."""
+    bsz, seq_len, num_heads, head_dim = x.shape
+    full_blocks = seq_len // block_size
+    rem = seq_len - full_blocks * block_size
+    parts: list[torch.Tensor] = []
+    if full_blocks > 0:
+        main = x[:, : full_blocks * block_size].reshape(bsz * full_blocks, block_size, num_heads * head_dim)
+        if pool_stride > 1 and block_size % pool_stride == 0:
+            main = main[:, ::pool_stride, :]
+        cut = (split_offset + pool_stride - 1) // pool_stride
+        part_a = main[:, :cut, :].mean(dim=1)
+        part_b = main[:, cut:, :].mean(dim=1) if cut < main.shape[1] else part_a
+        stacked = torch.stack((part_a, part_b), dim=1).view(bsz, 2 * full_blocks, num_heads, head_dim)
+        parts.append(stacked)
+    if rem > 0:
+        tail = x[:, full_blocks * block_size :]
+        if pool_stride > 1:
+            tail = tail[:, ::pool_stride, :, :]
+        eff_split = min(split_offset, rem)
+        cut = (eff_split + pool_stride - 1) // pool_stride
+        t_a = tail[:, :cut].mean(dim=1, keepdim=True)
+        t_b = tail[:, cut:].mean(dim=1, keepdim=True) if cut < tail.shape[1] else t_a
+        parts.append(torch.cat((t_a, t_b), dim=1))
+    pooled_bsnd = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+    return pooled_bsnd.transpose(1, 2).contiguous()
+
+
+def _bsnd_block_mean_pool_torch(
+    x: torch.Tensor, block_size: int, pool_stride: int = 1
+) -> torch.Tensor:
+    """Pool [B, S, H, D] BSND tensor into [B, H, num_blocks, D] BNSD block means without full-S transpose."""
+    bsz, seq_len, num_heads, head_dim = x.shape
+    full_blocks = seq_len // block_size
+    rem = seq_len - full_blocks * block_size
+    parts: list[torch.Tensor] = []
+    if full_blocks > 0:
+        main = x[:, : full_blocks * block_size].reshape(bsz * full_blocks, block_size, num_heads * head_dim)
+        if pool_stride > 1 and block_size % pool_stride == 0:
+            main = main[:, ::pool_stride, :]
+        parts.append(main.mean(dim=1).view(bsz, full_blocks, num_heads, head_dim))
+    if rem > 0:
+        tail = x[:, full_blocks * block_size :]
+        if pool_stride > 1:
+            tail = tail[:, ::pool_stride, :, :]
+        parts.append(tail.mean(dim=1, keepdim=True))
+    pooled_bsnd = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+    # [B, N_blk, H, D] is 128x smaller than [B, S, H, D] -> transpose is negligible.
+    return pooled_bsnd.transpose(1, 2).contiguous()
+
+
+def _bsnd_qk_block_mean_pool(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    block_size: int,
+    pool_stride: int = 1,
+    *,
+    split_offset: int = 0,
+    use_triton: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pool contiguous BSND Q & K [B, S, H, D] directly into BNSD [B, H, M*num_blocks, D].
+
+    When ``0 < split_offset < block_size`` (non-128-aligned text prefix), each 128-token block
+    is split at ``split_offset`` into two pure 2D-tile sub-blocks (M=2) in one HBM pass so
+    straddling tokens (e.g. left-edge 8-token strips when prefix_len=120) are never diluted
+    by adjacent opposite-edge tiles.
+    """
+    global _BSND_POOL_TRITON_UNSUPPORTED
+    bsz, seq_len, num_heads, head_dim = q.shape
+    num_blocks = math.ceil(seq_len / block_size)
+    use_split2 = 0 < split_offset < block_size
+    if (
+        use_triton
+        and q.device.type == "npu"
+        and not _BSND_POOL_TRITON_UNSUPPORTED
+        and q.shape == k.shape
+        and q.dtype == k.dtype
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and block_size % pool_stride == 0
+        and head_dim > 0
+        and (head_dim & (head_dim - 1)) == 0
+    ):
+        kernel = _get_bsnd_qk_split2_triton_kernel() if use_split2 else _get_bsnd_qk_pool_triton_kernel()
+        if kernel is not None:
+            if num_heads % 8 == 0 and head_dim <= 128:
+                gh = 8
+            elif num_heads % 4 == 0:
+                gh = 4
+            elif num_heads % 2 == 0:
+                gh = 2
+            else:
+                gh = 1
+            head_groups = num_heads // gh
+            n_steps = block_size // pool_stride
+            bt = 8 if n_steps >= 8 else (4 if n_steps >= 4 else (2 if n_steps >= 2 else 1))
+            out_blocks = 2 * num_blocks if use_split2 else num_blocks
+            q_out = torch.empty((bsz, num_heads, out_blocks, head_dim), dtype=q.dtype, device=q.device)
+            k_out = torch.empty((bsz, num_heads, out_blocks, head_dim), dtype=k.dtype, device=k.device)
+            try:
+                if use_split2:
+                    kernel[(num_blocks, bsz * head_groups)](
+                        q,
+                        k,
+                        q_out,
+                        k_out,
+                        seq_len,
+                        split_offset,
+                        q.stride(0),
+                        q.stride(1),
+                        q_out.stride(0),
+                        q_out.stride(1),
+                        head_groups,
+                        BLOCK_SIZE=block_size,
+                        POOL_STRIDE=pool_stride,
+                        GH=gh,
+                        HEAD_DIM=head_dim,
+                        BT=bt,
+                    )
+                else:
+                    kernel[(num_blocks, bsz * head_groups)](
+                        q,
+                        k,
+                        q_out,
+                        k_out,
+                        seq_len,
+                        q.stride(0),
+                        q.stride(1),
+                        q_out.stride(0),
+                        q_out.stride(1),
+                        head_groups,
+                        BLOCK_SIZE=block_size,
+                        POOL_STRIDE=pool_stride,
+                        GH=gh,
+                        HEAD_DIM=head_dim,
+                        BT=bt,
+                    )
+                return q_out, k_out
+            except Exception as exc:
+                _BSND_POOL_TRITON_UNSUPPORTED = True
+                logger.warning_once(
+                    "BSND Triton block-mean-pool failed (%s); falling back to PyTorch BSND pool.",
+                    exc,
+                )
+    if use_split2:
+        return (
+            _bsnd_block_split2_mean_pool_torch(q, block_size, split_offset, pool_stride),
+            _bsnd_block_split2_mean_pool_torch(k, block_size, split_offset, pool_stride),
+        )
+    return (
+        _bsnd_block_mean_pool_torch(q, block_size, pool_stride),
+        _bsnd_block_mean_pool_torch(k, block_size, pool_stride),
+    )
+
+
+def _build_smask_from_topk(
+    topk_idx: torch.Tensor,
+    num_blocks: int,
+    n_txt_blocks: int,
+    *,
+    keep_diag: bool = True,
+    keep_tridiag: bool = True,
+    pin_text: bool = True,
+    pin_text_rows: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build 32-aligned int8 smask [B, H, N_blk, align32] and int32 sct [B, H, N_blk] for AdaBSA."""
+    bsz, head_num = topk_idx.shape[0], topk_idx.shape[1]
+    align32 = ((num_blocks + 31) // 32) * 32
+    smask = torch.zeros((bsz, head_num, num_blocks, align32), dtype=torch.int8, device=topk_idx.device)
+    idx_i64 = topk_idx if topk_idx.dtype == torch.int64 else topk_idx.to(torch.int64)
+    smask.scatter_(-1, idx_i64, 1)
+    if keep_diag or keep_tridiag:
+        # Use 4D scatter_ instead of advanced indexing smask[:, :, diag, diag] = 1:
+        # on Ascend A3, aclnnIndexPut cliffs 26x at H=56 (3.39 ms vs 0.08 ms for scatter_).
+        diag_col, prev_col, next_col = _get_cached_diag_indices(num_blocks, topk_idx.device)
+        if keep_diag:
+            smask.scatter_(-1, diag_col.expand(bsz, head_num, num_blocks, 1), 1)
+        if keep_tridiag:
+            smask.scatter_(-1, prev_col.expand(bsz, head_num, num_blocks, 1), 1)
+            smask.scatter_(-1, next_col.expand(bsz, head_num, num_blocks, 1), 1)
+    if n_txt_blocks > 0 and pin_text:
+        smask[:, :, :, :n_txt_blocks] = 1
+        if pin_text_rows:
+            smask[:, :, :n_txt_blocks, :num_blocks] = 1
+    else:
+        smask[:, :, :, 0] = 1
+    # Padding columns [num_blocks:align32] are guaranteed 0 -> full-row sum avoids slice copy.
+    sct = smask.sum(dim=-1, dtype=torch.int32).contiguous()
+    return smask, sct
+
+
+def _estimate_mask_bsnd_pool(
+    q_c: torch.Tensor,
+    k_c: torch.Tensor,
+    *,
+    scale: float,
+    sparsity: float,
+    cdf_threshold: float,
+    block_size: int,
+    n_txt_blocks: int,
+    prefix_len: int = 0,
+    pool_stride: int = 1,
+    use_split2: bool = True,
+    use_triton: bool = True,
+    fp32_matmul: bool = False,
+    keep_diag: bool = True,
+    keep_tridiag: bool = True,
+    pin_text: bool = True,
+    pin_text_rows: bool = True,
+    save_topk: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Zero-full-transpose BSND block-mean-pool mask estimator for native BSND AdaBSA."""
+    bsz, seq_len, head_num, _ = q_c.shape
+    num_blocks = math.ceil(seq_len / block_size)
+    split_offset = (prefix_len % block_size) if (use_split2 and prefix_len > 0) else 0
+    q_pool, k_pool = _bsnd_qk_block_mean_pool(
+        q_c, k_c, block_size, pool_stride, split_offset=split_offset, use_triton=use_triton
+    )
+    if fp32_matmul:
+        raw_scores = torch.matmul(q_pool.float(), k_pool.float().transpose(-1, -2))
+    else:
+        raw_scores = torch.matmul(q_pool, k_pool.transpose(-1, -2))
+    if split_offset > 0:
+        # Reduce 2x2 tile-aligned sub-blocks via hardware MaxPool2D -> [B, H, N_blk, N_blk].
+        scores = torch.nn.functional.max_pool2d(raw_scores, kernel_size=2, stride=2).float()
+    else:
+        scores = raw_scores if raw_scores.dtype == torch.float32 else raw_scores.float()
+
+    eff_tridiag = bool(keep_tridiag and (prefix_len % block_size != 0))
+    keep_k = max(1, min(num_blocks, math.ceil(num_blocks * (1.0 - sparsity))))
+    if cdf_threshold < 1.0:
+        probs = torch.softmax(scores * scale, dim=-1)
+        sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
+        cumsum = torch.cumsum(sorted_probs, dim=-1)
+        # Keep every block up to and including the first block crossing cdf_threshold,
+        # floored by keep_k so row_sparse lower bound is always respected.
+        cdf_keep = (cumsum - sorted_probs) < cdf_threshold
+        cdf_keep[..., :keep_k] = True
+        align32 = ((num_blocks + 31) // 32) * 32
+        smask = torch.zeros((bsz, head_num, num_blocks, align32), dtype=torch.int8, device=q_c.device)
+        smask.scatter_(-1, sorted_idx, cdf_keep.to(torch.int8))
+        if keep_diag or eff_tridiag:
+            diag_col, prev_col, next_col = _get_cached_diag_indices(num_blocks, q_c.device)
+            if keep_diag:
+                smask.scatter_(-1, diag_col.expand(bsz, head_num, num_blocks, 1), 1)
+            if eff_tridiag:
+                smask.scatter_(-1, prev_col.expand(bsz, head_num, num_blocks, 1), 1)
+                smask.scatter_(-1, next_col.expand(bsz, head_num, num_blocks, 1), 1)
+        if n_txt_blocks > 0 and pin_text:
+            smask[:, :, :, :n_txt_blocks] = 1
+            if pin_text_rows:
+                smask[:, :, :n_txt_blocks, :num_blocks] = 1
+        else:
+            smask[:, :, :, 0] = 1
+        sct = smask.sum(dim=-1, dtype=torch.int32).contiguous()
+        return smask, sct, None
+
+    need_sorted = bool(save_topk and num_blocks <= 32767)
+    topk_idx = torch.topk(scores, k=keep_k, dim=-1, sorted=need_sorted).indices
+    smask, sct = _build_smask_from_topk(
+        topk_idx,
+        num_blocks,
+        n_txt_blocks,
+        keep_diag=keep_diag,
+        keep_tridiag=eff_tridiag,
+        pin_text=pin_text,
+        pin_text_rows=pin_text_rows,
+    )
+    topk_saved = topk_idx.to(torch.int16).contiguous() if need_sorted else None
+    return smask, sct, topk_saved
 
 
 @functools.lru_cache(maxsize=32)
@@ -604,9 +1061,6 @@ class RainFusionAttentionImpl(AttentionImpl):
             kernel_dtype="fp16",
             input_scale=float(metadata.extra.get("laser_input_scale", 256.0)),
         )
-        isolation = metadata.extra.get(REFERENCE_ISOLATION_METRICS)
-        if isolation is not None and plan.sparse_query_rows:
-            isolation.record_sparse_layer()
         if used_q == query.shape[1]:
             return out
         padded = torch.zeros_like(query)
@@ -1020,6 +1474,19 @@ class RainFusionAttentionImpl(AttentionImpl):
 
             # Resolve cross-step AdaBSA mask cache first so native BSND reuse steps skip Q/K transposes!
             mask_reuse_raw = os.getenv("VLLM_OMNI_ADABSA_MASK_REUSE", "").strip()
+            pin_text = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0"
+            pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
+            bsnd_pool_raw = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL", "0").strip()
+            use_bsnd_pool = bsnd_pool_raw not in ("", "0", "false", "False")
+            bsnd_pool_stride = int(os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_STRIDE", "1") or "1")
+            if bsnd_pool_stride <= 0 or _BLOCK_SIZE % bsnd_pool_stride != 0:
+                bsnd_pool_stride = 1
+            bsnd_pool_triton = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_TRITON", "1") != "0"
+            bsnd_pool_fp32 = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_FP32", "0") == "1"
+            bsnd_pool_keep_diag = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_KEEP_DIAG", "1") != "0"
+            bsnd_pool_split2 = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_SPLIT2", "1") != "0"
+            bsnd_pool_tridiag = os.getenv("VLLM_OMNI_ADABSA_BSND_POOL_TRIDIAG", "1") != "0"
+
             smask = None
             sct = None
             mask_cache_key = (seq_len, head_num, n_txt_blocks, str(q.device))
@@ -1056,6 +1523,31 @@ class RainFusionAttentionImpl(AttentionImpl):
                     and cached_mask[1] == mask_cache_key
                 ):
                     smask, sct = cached_mask[2], cached_mask[3]
+                    cached_sp = cached_mask[4] if len(cached_mask) >= 5 else eff_sparsity
+                    cached_topk = cached_mask[5] if len(cached_mask) >= 6 else None
+                    # When reusing an earlier lower-sparsity mask (e.g. Step 0 sp=0.80 -> Step 1 sp=0.92),
+                    # trim the saved sorted top-k ranking in ~0.03 ms so Step 1 gets full tighter sparsity.
+                    if cached_topk is not None and eff_sparsity > cached_sp + 1e-6:
+                        new_keep_k = max(1, min(num_blocks, math.ceil(num_blocks * (1.0 - eff_sparsity))))
+                        if new_keep_k < cached_topk.shape[-1]:
+                            trimmed_topk = cached_topk[..., :new_keep_k]
+                            smask, sct = _build_smask_from_topk(
+                                trimmed_topk,
+                                num_blocks,
+                                n_txt_blocks,
+                                keep_diag=bsnd_pool_keep_diag,
+                                keep_tridiag=(bsnd_pool_tridiag and (prefix_len % _BLOCK_SIZE != 0)),
+                                pin_text=pin_text,
+                                pin_text_rows=pin_rows,
+                            )
+                            mask_cache[chunk_idx] = (
+                                step_idx,
+                                mask_cache_key,
+                                smask,
+                                sct,
+                                eff_sparsity,
+                                trimmed_topk,
+                            )
                 elif chunk_idx == 0 and cached_mask is not None and cached_mask[0] >= step_idx:
                     mask_cache.clear()
 
@@ -1066,31 +1558,64 @@ class RainFusionAttentionImpl(AttentionImpl):
                 q_bnsd_est = None
                 k_bnsd_est = None
                 if smask is None or sct is None:
-                    # Only transpose Q & K for bug-free BNSD sparse_block_estimate; V & Output stay BSND!
-                    q_bnsd_est = q_c.transpose(1, 2).contiguous()
-                    k_bnsd_est = k_c.transpose(1, 2).contiguous()
-                    smask, sct = get_estimate_mask(
-                        q_bnsd_est,
-                        k_bnsd_est,
-                        None,
-                        scale=self.softmax_scale,
-                        head_num=head_num,
-                        is_causal=False,
-                        input_layout="BNSD",
-                        sparsity=eff_sparsity,
-                        cdf_threshold=cdf_threshold,
-                        sparse_size=_BLOCK_SIZE,
-                        stride=stride,
-                    )
-                    if n_txt_blocks > 0 and os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT", "1") != "0":
-                        pin_rows = os.getenv("VLLM_OMNI_ADABSA_PIN_TEXT_ROWS", "1") != "0"
-                        if n_txt_blocks > 1 or pin_rows:
-                            smask[:, :, :, :n_txt_blocks] = 1
-                            if pin_rows:
-                                smask[:, :, :n_txt_blocks, :num_blocks] = 1
-                            sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
+                    topk_saved = None
+                    if use_bsnd_pool:
+                        save_topk = (
+                            mask_cache is not None
+                            and step_idx is not None
+                            and (step_idx > 0 or 0 in refresh_steps)
+                        )
+                        smask, sct, topk_saved = _estimate_mask_bsnd_pool(
+                            q_c,
+                            k_c,
+                            scale=self.softmax_scale,
+                            sparsity=eff_sparsity,
+                            cdf_threshold=cdf_threshold,
+                            block_size=_BLOCK_SIZE,
+                            n_txt_blocks=n_txt_blocks,
+                            prefix_len=prefix_len,
+                            pool_stride=bsnd_pool_stride,
+                            use_split2=bsnd_pool_split2,
+                            use_triton=bsnd_pool_triton,
+                            fp32_matmul=bsnd_pool_fp32,
+                            keep_diag=bsnd_pool_keep_diag,
+                            keep_tridiag=bsnd_pool_tridiag,
+                            pin_text=pin_text,
+                            pin_text_rows=pin_rows,
+                            save_topk=save_topk,
+                        )
+                    else:
+                        # Only transpose Q & K for bug-free BNSD sparse_block_estimate; V & Output stay BSND!
+                        q_bnsd_est = q_c.transpose(1, 2).contiguous()
+                        k_bnsd_est = k_c.transpose(1, 2).contiguous()
+                        smask, sct = get_estimate_mask(
+                            q_bnsd_est,
+                            k_bnsd_est,
+                            None,
+                            scale=self.softmax_scale,
+                            head_num=head_num,
+                            is_causal=False,
+                            input_layout="BNSD",
+                            sparsity=eff_sparsity,
+                            cdf_threshold=cdf_threshold,
+                            sparse_size=_BLOCK_SIZE,
+                            stride=stride,
+                        )
+                        if n_txt_blocks > 0 and pin_text:
+                            if n_txt_blocks > 1 or pin_rows:
+                                smask[:, :, :, :n_txt_blocks] = 1
+                                if pin_rows:
+                                    smask[:, :, :n_txt_blocks, :num_blocks] = 1
+                                sct = smask[:, :, :, :num_blocks].sum(dim=-1, dtype=torch.int32)
                     if mask_cache is not None and step_idx is not None and (step_idx > 0 or 0 in refresh_steps):
-                        mask_cache[chunk_idx] = (step_idx, mask_cache_key, smask, sct)
+                        mask_cache[chunk_idx] = (
+                            step_idx,
+                            mask_cache_key,
+                            smask,
+                            sct,
+                            eff_sparsity,
+                            topk_saved,
+                        )
 
                 # Opt-in CANN 9.2.1 native npu_block_sparse_attention (BNSD, inner_precise=0) on
                 # mask-refresh calls where Q/K BNSD are ALREADY materialized (beats MindIE-SD BSND

@@ -19,12 +19,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /opt/minimax_h3_opt
 
-# Copy all 22 verified optimization patches (pipeline/01..11 + kernels/01..11) and launcher.
+# Copy all 23 verified optimization patches (pipeline/01..11 + kernels/01..12), DP proxy, and launcher.
 COPY patches/ /opt/minimax_h3_opt/patches/
 COPY apply_all_patches.sh /opt/minimax_h3_opt/apply_all_patches.sh
 COPY start.sh /opt/minimax_h3_opt/start.sh
+COPY dp_proxy.py /opt/minimax_h3_opt/dp_proxy.py
 
-RUN chmod +x /opt/minimax_h3_opt/apply_all_patches.sh /opt/minimax_h3_opt/start.sh && \
+RUN chmod +x /opt/minimax_h3_opt/apply_all_patches.sh /opt/minimax_h3_opt/start.sh /opt/minimax_h3_opt/dp_proxy.py && \
     bash /opt/minimax_h3_opt/apply_all_patches.sh --repo /vllm-workspace/vllm-omni --apply && \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m py_compile \
       /vllm-workspace/vllm-omni/vllm_omni/diffusion/ipc.py \
@@ -56,7 +57,8 @@ RUN chmod +x /opt/minimax_h3_opt/apply_all_patches.sh /opt/minimax_h3_opt/start.
       /vllm-workspace/vllm-omni/vllm_omni/entrypoints/openai/image_api_utils.py \
       /vllm-workspace/vllm-omni/vllm_omni/platforms/npu/models/minimax_h3_image.py \
       /vllm-workspace/vllm-omni/vllm_omni/platforms/npu/platform.py \
-      /vllm-workspace/vllm-omni/vllm_omni/quantization/int8_config.py && \
+      /vllm-workspace/vllm-omni/vllm_omni/quantization/int8_config.py \
+      /opt/minimax_h3_opt/dp_proxy.py && \
     ln -sf /opt/minimax_h3_opt/start.sh /usr/local/bin/start-minimax-h3-image
 
 WORKDIR /workspace

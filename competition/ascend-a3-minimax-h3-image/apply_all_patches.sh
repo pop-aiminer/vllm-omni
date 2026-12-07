@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Apply, verify, check status of, or revert all 22 Ascend A3 MiniMax-H3-Image
-# optimization patches (pipeline/01..11 + kernels/01..11) against vLLM-Omni (base eb8b991).
+# Apply, verify, check status of, or revert all 23 Ascend A3 MiniMax-H3-Image
+# optimization patches (pipeline/01..11 + kernels/01..12) against vLLM-Omni (base eb8b991).
 #
 # Usage:
 #   bash apply_all_patches.sh [--repo <vllm-omni-dir>] [--apply|--check|--status|--revert]
@@ -18,9 +18,9 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
 PATCH_ROOT="${SCRIPT_DIR}/patches"
 
-# Exact verified application order (22 patches on base commit eb8b991):
+# Exact verified application order (23 patches on base commit eb8b991):
 #   pipeline/01..06 -> kernels/01..06 -> pipeline/07 -> kernels/07..09
-#   -> pipeline/08 -> kernels/10 -> pipeline/09 -> pipeline/10 -> kernels/11 -> pipeline/11.
+#   -> pipeline/08 -> kernels/10 -> pipeline/09 -> pipeline/10 -> kernels/11 -> pipeline/11 -> kernels/12.
 # Note: kernels/01b is intentionally omitted because pipeline/03 already adds
 # minimax_h3_publish_denoise_progress() to pipeline_minimax_h3_image.py.
 ALL_PATCHES=(
@@ -46,6 +46,7 @@ ALL_PATCHES=(
   "pipeline/10_npu_fused_qk_rope_wire_and_shm_ring.patch"
   "kernels/11_npu_fused_triton_qk_norm_rope96_and_bsa_refresh.patch"
   "pipeline/11_fast_shared_storage_weight_load.patch"
+  "kernels/12_npu_bsnd_pool_mask_and_taylor_cache.patch"
 )
 
 ACTION="--apply"
@@ -114,7 +115,7 @@ case "${ACTION}" in
   --status|status)
     echo "=== Target repo: ${REPO_DIR} ==="
     git -c safe.directory='*' -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || echo "(non-git directory)"
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all22_status.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all23_status.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     declare -A STATES
@@ -137,7 +138,7 @@ case "${ACTION}" in
   --check|check)
     # Verify full sequential application in an isolated temporary sandbox
     # without mutating REPO_DIR.
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all22_check.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all23_check.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     for rel in "${ALL_PATCHES[@]}"; do
@@ -150,7 +151,7 @@ case "${ACTION}" in
   --apply|apply)
     # Stack-aware idempotency check in an isolated sandbox: detects both full
     # 22/22 application and partial/incremental upgrades (e.g. 21/22 -> 22/22).
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all22_idemp.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omni_all23_idemp.XXXXXX")"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     collect_patch_files "${TMP_DIR}"
     declare -A ALREADY_APPLIED
